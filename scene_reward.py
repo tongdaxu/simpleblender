@@ -1,0 +1,212 @@
+"""MS-Swift GRPO reward: original correctness + repair-assisted DINO cosine."""
+import os
+import time
+import sys
+import json
+import traceback
+import uuid
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+import threading
+
+import torch
+import torch.nn.functional as F
+from PIL import Image
+try:
+    from swift.rewards import ORM, orms
+except ImportError:
+    from swift.plugin import ORM, orms
+
+sys.path.insert(0, os.environ.get('SCENE_PROJECT_DIR', str(Path(__file__).resolve().parent)))
+from blender_backend import render_scene
+from model_backend import extract_python, LLMBackend
+
+import torch
+from transformers import AutoModel, AutoImageProcessor
+from transformers.integrations.deepspeed import (
+    unset_hf_deepspeed_config,
+    set_hf_deepspeed_config,
+)
+import transformers.integrations.deepspeed as hf_ds
+
+def load_dino(model_name, device):
+    # Preserve the policy model's DeepSpeed configuration.
+    ref = getattr(hf_ds, "_hf_deepspeed_config_weak_ref", None)
+    old_config = ref() if ref is not None else None
+
+    unset_hf_deepspeed_config()
+
+    try:
+        processor = AutoImageProcessor.from_pretrained(
+            model_name
+        )
+
+        model = AutoModel.from_pretrained(
+            model_name,
+            torch_dtype=torch.bfloat16,
+        )
+
+        model = model.to(device)
+        model.eval()
+        model.requires_grad_(False)
+
+    finally:
+        if old_config is not None:
+            set_hf_deepspeed_config(old_config)
+
+    return processor, model
+
+REPAIR_SYSTEM = '''You are a Blender 5.0.1 Python expert. Repair the supplied script using the error traceback. Your output will be saved as scene.py and executed by render_scene() in blender_backend.py in a fresh headless Blender scene. It must pass ast.parse() and execute successfully, construct all geometry and materials at execution time, and assign an active camera to bpy.context.scene.camera. Define variables and invoke scene construction functions. Fix syntax, indentation, imports, undefined names and invalid Blender APIs. Do not access source images, external files, network, subprocesses or PIL. Do not render, save or exit Blender. Make minimal corrections only; preserve geometry, materials, object counts, layout and camera. Do not redesign the scene or remove objects to bypass errors. Return the entire executable Python script only, without Markdown fences or explanations.'''
+
+class SceneReward(ORM):
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        self.root = Path(os.getenv('SCENE_REWARD_DIR', './reward_outputs')).resolve()
+        self.workers = int(os.getenv('SCENE_REWARD_WORKERS', '2'))
+        self.attempts = int(os.getenv('SCENE_REPAIR_ATTEMPTS', '1'))
+        self.rank = int(os.getenv('RANK', '0'))
+        device = os.getenv('SCENE_DINO_DEVICE', 'cuda')
+        if device == 'cuda':
+            local_rank = int(os.getenv('LOCAL_RANK', '0'))
+            device = f'cuda:{local_rank if torch.cuda.device_count() > 1 else 0}'
+        self.device = torch.device(device)
+        self.dino_dtype = torch.bfloat16 if self.device.type == 'cuda' else torch.float32
+        self.dino = None
+        if os.getenv('SCENE_ALLOW_EXECUTION') != '1':
+            raise RuntimeError('Configure isolated Blender execution before setting SCENE_ALLOW_EXECUTION=1')
+
+    def render(self, text, folder, size):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder/'candidate.txt').write_text(text, encoding='utf-8')
+        try:
+            paths = render_scene(extract_python(text), folder, resolution=size,
+                blender_path=os.environ['SCENE_BLENDER'], samples=int(os.getenv('SCENE_RENDER_SAMPLES','8')),
+                timeout=int(os.getenv('SCENE_RENDER_TIMEOUT','120')),
+                rgb_only=os.getenv('SCENE_RGB_ONLY','1') == '1',
+                threads=int(os.getenv('SCENE_BLENDER_THREADS','2')))
+            with Image.open(paths['render']) as im:
+                result = im.convert('RGB')
+            if result.size != size: raise ValueError('Unexpected render size')
+            return result, ''
+        except Exception:
+            error = traceback.format_exc()
+            (folder/'error.log').write_text(error)
+            return None, error
+
+    def evaluate_render(self, task):
+
+
+        text, source, folder = task
+
+        print(
+            f"[Render START] rank={self.rank} "
+            f"thread={threading.get_ident()} "
+            f"sample={folder.name}",
+            flush=True,
+        )
+        folder.mkdir(parents=True, exist_ok=True)
+        with Image.open(source) as im: ref = im.convert('RGB')
+        ref.save(folder/'reference.png')
+        (folder/'code_before_repair.py').write_text(text, encoding='utf-8')
+        t0 = time.perf_counter()
+        original, error = self.render(text, folder/'original', ref.size)
+        timings = dict(original_render=time.perf_counter()-t0, copilot=0.0, repaired_render=0.0)
+        chosen, candidate = original, text
+        repair_error = ''
+        final_code = text if original is not None else None
+        attempts = 0
+        if original is None and text.strip() and self.attempts:
+            teacher = LLMBackend(backend='copilot', model=os.getenv('SCENE_REPAIR_MODEL') or None,
+                copilot=os.getenv('SCENE_COPILOT','copilot'), timeout=int(os.getenv('SCENE_REPAIR_TIMEOUT','1200')))
+            feedback = error
+            for i in range(self.attempts):
+                attempts += 1
+                attempt = folder/f'repair_{i:02d}'
+                attempt.mkdir(exist_ok=True)
+                try:
+                    t0 = time.perf_counter()
+                    candidate = teacher.generate_code(prompt='Fix the execution errors in scene.py.',
+                        system_prompt=REPAIR_SYSTEM, previous_code=candidate, feedback=feedback[-8000:])
+                    timings["copilot"] += time.perf_counter()-t0
+                    final_code = candidate
+                    t0 = time.perf_counter()
+                    chosen, repair_error = self.render(candidate, attempt, ref.size)
+                    timings["repaired_render"] += time.perf_counter()-t0
+                except SyntaxError as exc:
+                    timings["copilot"] += time.perf_counter()-t0
+                    repair_error = traceback.format_exc()
+                    candidate = getattr(exc, 'generated_code', candidate)
+                    final_code = candidate
+                except Exception:
+                    # Provider/auth/network failures are infrastructure failures, not policy failures.
+                    (attempt/'provider_error.log').write_text(traceback.format_exc())
+                    raise
+                if final_code is not None: (attempt/'code_output.py').write_text(final_code, encoding='utf-8')
+                (attempt/'error.log').write_text(repair_error)
+                if chosen is not None: break
+                feedback = repair_error
+        if final_code is not None: (folder/'code_after_repair.py').write_text(final_code, encoding='utf-8')
+        white = Image.new('RGB', ref.size, 'white')
+        (original if original is not None else white).save(folder/'original_render.png')
+        (chosen if chosen is not None else white).save(folder/'repaired_render.png')
+        return dict(source=source, folder=folder, chosen=chosen, original_success=original is not None,
+                    final_success=chosen is not None, repair_attempts=attempts, timings=timings, error=error, repair_error=repair_error)
+
+    def load_dino(self):
+        if self.dino is None:
+            from transformers import AutoImageProcessor, AutoModel
+            local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+            device = torch.device(f"cuda:{local_rank}")
+
+            self.processor, self.dino = load_dino(
+                "facebook/dinov2-base",
+                device,
+            )
+    @torch.inference_mode()
+    def features(self, images):
+        self.load_dino()
+        inputs = self.processor(images=images, return_tensors='pt').to(self.device)
+        inputs = {k: v.to(self.dino_dtype) if v.is_floating_point() else v for k, v in inputs.items()}
+        return F.normalize(self.dino(**inputs).last_hidden_state[:,0].float(), dim=-1).cpu()
+
+    @lru_cache(maxsize=4096)
+    def source_feature(self, path):
+        with Image.open(path) as im: return self.features([im.convert('RGB')])[0]
+
+    def __call__(self, completions, source_image=None, images=None, **kwargs):
+        if source_image is None:
+            if images is None: raise ValueError('Reward requires source_image or images column')
+            source_image = [x[0] for x in images]
+        if len(source_image) != len(completions): raise ValueError('Completion/image alignment mismatch')
+        batch = self.root / f'rank_{self.rank:03d}' / uuid.uuid4().hex
+        tasks = []
+        for i, (text, path) in enumerate(zip(completions, source_image)):
+            if not isinstance(text, str): raise TypeError('Expected text completions from MS-Swift')
+            if not isinstance(path, str): raise TypeError('Expected source_image path strings; preserve custom columns')
+            tasks.append((text.rsplit('</think>',1)[-1].strip(), path, batch/f'{i:04d}'))
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            results = list(pool.map(self.evaluate_render, tasks))
+        render_wall = time.perf_counter()-t0
+        t0 = time.perf_counter()
+        scores = [0.0]*len(results)
+        valid = [i for i,r in enumerate(results) if r['final_success']]
+        bs = int(os.getenv('SCENE_DINO_BATCH','8'))
+        for start in range(0,len(valid),bs):
+            ids = valid[start:start+bs]
+            feats = self.features([results[i]['chosen'] for i in ids])
+            for i, feat in zip(ids, feats):
+                scores[i] = float(torch.dot(self.source_feature(results[i]['source']), feat).clamp(-1,1))
+        dino_wall = time.perf_counter()-t0
+        rewards = []
+        for r, cosine in zip(results,scores):
+            corr = 0.0 if r['original_success'] else -1.0
+            reward = corr + cosine
+            rewards.append(reward)
+            folder = r.pop('folder'); r.pop('chosen')
+            r.update(R_corr=corr,R_cos=cosine,reward=reward)
+            (folder/'result.json').write_text(json.dumps(r,indent=2))
+        return rewards
+
+orms['scene_reward'] = SceneReward

@@ -9,18 +9,33 @@ from PIL import Image
 from tqdm import tqdm
 
 
-SYSTEM_PROMPT = (
-    "You are an expert in Blender Python programming. "
-    "Given an input image, reconstruct its visual content "
-    "as a 3D scene using Blender Python. "
-    "Return only executable Python code, "
-    "without explanations or Markdown code fences."
-)
+SYSTEM_PROMPT = """You are an expert in Blender 5.0.1 Python programming and image-to-3D scene reconstruction.
+
+Given a reference image, generate a complete Blender Python script that reconstructs its visual content as a simplified, editable 3D scene.
+
+Your output will be saved as scene.py and executed by render_scene() in blender_backend.py, which runs Blender headlessly in a fresh scene.
+
+Execution requirements:
+- Return syntactically valid, complete, executable Python code that passes ast.parse().
+- Use valid Blender 5.0.1 APIs.
+- Construct all objects, geometry, materials, and cameras when the script is executed.
+- Define all required variables and functions before use, and explicitly invoke scene construction functions without requiring arguments from the backend.
+- Assign an active camera to bpy.context.scene.camera.
+- Use procedural geometry and materials without external assets.
+- Use material.diffuse_color to specify object colors.
+- Do not access the reference image, external files, network, or subprocesses.
+- Do not use PIL or other unavailable third-party packages.
+- Do not render images, save Blender files, or terminate Blender. The rendering backend handles these operations.
+
+Reconstruct the reference image as accurately as possible, preserving object shapes, colors, counts, spatial relationships, proportions, composition, and camera perspective.
+
+Return only the complete Python script, without Markdown fences, explanations, placeholders, or incomplete implementations."""
+
 
 USER_PROMPT = (
     "<image>\n"
-    "Generate a complete Blender Python script that "
-    "reconstructs the given image as a 3D scene."
+    "Generate a complete, executable Blender Python script that "
+    "reconstructs this reference image as a 3D scene."
 )
 
 

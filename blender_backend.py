@@ -80,6 +80,13 @@ for obj in s.objects:
             obj.data.materials.append(default)
         for i, mat in enumerate(obj.data.materials):
             if mat is None: obj.data.materials[i] = default
+if cfg.get('rgb_only', False):
+    s.render.use_compositing = False
+    s.render.use_sequencer = False
+    s.render.filepath = str(out / 'render.png')
+    bpy.context.view_layer.material_override = None
+    bpy.ops.render.render(write_still=True)
+    sys.exit(0)
 layer = bpy.context.view_layer
 layer.use_pass_z = True
 layer.use_pass_normal = True
@@ -176,7 +183,7 @@ for name in ('_normal.exr','_index.exr'):
 def render_scene(script: str, output_dir, resolution=(512, 512), *,
                  blender_path='blender', samples=32, ao_distance=1.0,
                  depth_edge_threshold=0.03, normal_edge_threshold=0.6,
-                 timeout=900):
+                 timeout=900, rgb_only=False, threads=None):
     """Execute trusted geometry code and return absolute output paths as strings.
 
     script is Python source, not a filename. Blender 5.x and NumPy compatible with its Python are required.
@@ -189,6 +196,7 @@ def render_scene(script: str, output_dir, resolution=(512, 512), *,
     if samples < 1 or ao_distance <= 0: raise ValueError('Invalid render settings')
     out = Path(output_dir).resolve(); out.mkdir(parents=True, exist_ok=True)
     names = dict(script='scene.py', blend='scene.blend', render='render.png', ao='ao.png', contour='contour.png', depth='depth.png', depth_raw='depth.exr', log='blender.log')
+    if rgb_only: names = {k:v for k,v in names.items() if k in ("script", "render", "log")}
     paths = {k: str(out/v) for k,v in names.items()}
     for k,p in paths.items():
         if k != 'script': Path(p).unlink(missing_ok=True)
@@ -197,13 +205,13 @@ def render_scene(script: str, output_dir, resolution=(512, 512), *,
     Path(paths['script']).write_text(script, encoding='utf-8')
     runner = out/'_render_runner.py'; runner.write_text(_RUNNER, encoding='utf-8')
     config = out/'_render_config.json'
-    config.write_text(json.dumps(dict(output_dir=str(out), resolution=resolution, samples=samples, ao_distance=ao_distance, depth_edge_threshold=depth_edge_threshold, normal_edge_threshold=normal_edge_threshold)))
+    config.write_text(json.dumps(dict(rgb_only=rgb_only, output_dir=str(out), resolution=resolution, samples=samples, ao_distance=ao_distance, depth_edge_threshold=depth_edge_threshold, normal_edge_threshold=normal_edge_threshold)))
     import os
     env = os.environ.copy()
     for key in ('OPENAI_API_KEY','GH_TOKEN','GITHUB_TOKEN','COPILOT_GITHUB_TOKEN'):
         env.pop(key,None)
     with open(paths['log'],'w') as log:
-        result = subprocess.run([blender_path,'--background','--factory-startup','--python-exit-code','1','--python',str(runner),'--',str(config)], cwd=out, stdout=log, stderr=subprocess.STDOUT, timeout=timeout, env=env)
+        result = subprocess.run([blender_path,'--background','--factory-startup', *(['--threads', str(threads)] if threads else []), '--python-exit-code','1','--python',str(runner),'--',str(config)], cwd=out, stdout=log, stderr=subprocess.STDOUT, timeout=timeout, env=env)
     missing = [k for k,p in paths.items() if not Path(p).is_file()]
     if result.returncode or missing:
         log_tail = Path(paths["log"]).read_text(encoding="utf-8", errors="replace")[-12000:]
