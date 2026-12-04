@@ -95,16 +95,7 @@ class SceneReward(ORM):
             return None, error
 
     def evaluate_render(self, task):
-
-
         text, source, folder = task
-
-        print(
-            f"[Render START] rank={self.rank} "
-            f"thread={threading.get_ident()} "
-            f"sample={folder.name}",
-            flush=True,
-        )
         folder.mkdir(parents=True, exist_ok=True)
         with Image.open(source) as im: ref = im.convert('RGB')
         ref.save(folder/'reference.png')
@@ -201,7 +192,7 @@ class SceneReward(ORM):
         dino_wall = time.perf_counter()-t0
         rewards = []
         for r, cosine in zip(results,scores):
-            corr = 0.0 if r['original_success'] else -1.0
+            corr = 0.0 if r['original_success'] else -0.1
             reward = corr + cosine
             rewards.append(reward)
             folder = r.pop('folder'); r.pop('chosen')
