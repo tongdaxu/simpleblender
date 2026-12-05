@@ -42,8 +42,18 @@ def worker(job_path):
     job = json.loads(Path(job_path).read_text())
     root = Path(job['root'])
     processor = AutoProcessor.from_pretrained(job['processor'])
-    model = AutoModelForImageTextToText.from_pretrained(job['checkpoint'],
+    config = json.loads((Path(job['checkpoint']) / 'config.json').read_text())
+    model_class = AutoModelForImageTextToText
+    if config.get('scene_vggt'):
+        from scene_vggt import SceneQwen38
+        model_class = SceneQwen38
+    model = model_class.from_pretrained(job['checkpoint'],
         torch_dtype=torch.bfloat16, attn_implementation=job['attention']).to('cuda:0').eval()
+    if config.get('scene_vggt'):
+        checkpoint = os.environ.get('SCENE_SFT_VGGT_CHECKPOINT')
+        if not checkpoint:
+            raise ValueError('VGGT checkpoint is required to validate this SFT model')
+        model.configure_vggt(checkpoint, processor)
     records = []
     for i, row in job['rows']:
         out = root / f'{i:03d}'

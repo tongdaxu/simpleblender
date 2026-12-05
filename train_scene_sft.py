@@ -1,11 +1,36 @@
+import argparse
 import os
+import sys
 
 from swift.pipelines.train.sft import SwiftSft
 from scene_validation import SceneValidationCallback
 
 
 class SceneSft(SwiftSft):
+    vggt_checkpoint = None
+    projector_only = False
+
+    def _prepare_model_tokenizer(self, **kwargs):
+        if not self.vggt_checkpoint:
+            return super()._prepare_model_tokenizer(**kwargs)
+
+        from transformers.integrations import is_deepspeed_zero3_enabled
+        from scene_vggt import SceneQwen38
+
+        if is_deepspeed_zero3_enabled():
+            raise ValueError("Use DDP or ZeRO-2 for VGGT SFT")
+        if self.args.tuner_type != "full" or self.args.tuner_backend == "unsloth":
+            raise ValueError("VGGT SFT requires the standard Swift loader and --tuner_type full")
+        super()._prepare_model_tokenizer(auto_model_cls=SceneQwen38, **kwargs)
+        if not isinstance(self.model, SceneQwen38):
+            raise RuntimeError("The Swift loader did not instantiate SceneQwen38")
+        self.model.configure_vggt(self.vggt_checkpoint, self.processor)
+
     def train(self, trainer, *args, **kwargs):
+        if self.vggt_checkpoint:
+            if self.projector_only:
+                self.model.requires_grad_(False)
+            self.model.model.visual.scene_vggt_projector.requires_grad_(True)
         if os.environ.get("SCENE_VAL_JSONL"):
             trainer.add_callback(
                 SceneValidationCallback(trainer)
@@ -16,5 +41,22 @@ class SceneSft(SwiftSft):
         )
 
 
-if __name__ == "__main__":
+def main():
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--vggt-checkpoint", "--vggt_checkpoint")
+    parser.add_argument("--vggt-projector-only", "--vggt_projector_only", action="store_true")
+    settings, swift_args = parser.parse_known_args()
+    if settings.vggt_projector_only and not settings.vggt_checkpoint:
+        parser.error("--vggt-projector-only requires --vggt-checkpoint")
+    if settings.vggt_checkpoint:
+        from pathlib import Path
+        checkpoint = str(Path(settings.vggt_checkpoint).expanduser().resolve(strict=True))
+        SceneSft.vggt_checkpoint = checkpoint
+        SceneSft.projector_only = settings.vggt_projector_only
+        os.environ["SCENE_SFT_VGGT_CHECKPOINT"] = checkpoint
+    sys.argv[1:] = swift_args
     SceneSft().main()
+
+
+if __name__ == "__main__":
+    main()
