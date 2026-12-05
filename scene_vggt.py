@@ -1,4 +1,4 @@
-"""Residual VGGT-Omega features for the standard HF Qwen image path."""
+"""VGGT-Omega feature fusion for the HF Qwen image path."""
 from functools import lru_cache
 
 import torch
@@ -6,6 +6,8 @@ from torch import nn
 from torch.nn import functional as F
 
 from transformers import Qwen3_5ForConditionalGeneration
+
+from scene_vggt_tokens import VGGT_GRID
 
 
 @lru_cache(maxsize=1)
@@ -41,20 +43,28 @@ class SceneQwen38(Qwen3_5ForConditionalGeneration):
     def new_projector(self):
         return nn.Linear(2048, self.config.text_config.hidden_size, bias=False)
 
-    def configure_vggt(self, checkpoint, processor):
+    def configure_vggt(self, checkpoint, processor, mode=None):
         if getattr(self, '_scene_vggt_hook', None) is not None:
             raise ValueError('VGGT is already configured')
+        saved_mode = getattr(self.config, 'scene_vggt_mode', 'addition')
+        if getattr(self.config, 'scene_vggt', False) and mode and mode != saved_mode:
+            raise ValueError(f'Checkpoint uses VGGT mode {saved_mode}, received {mode}')
+        mode = mode or saved_mode
+        if mode not in {'addition', 'concatenation'}:
+            raise ValueError(f'Invalid VGGT mode: {mode}')
         visual = self.model.visual
         if not hasattr(visual, 'scene_vggt_projector'):
             anchor = next(visual.parameters())
             projector = self.new_projector().to(device=anchor.device, dtype=anchor.dtype)
-            nn.init.zeros_(projector.weight)
+            if mode == 'addition':
+                nn.init.zeros_(projector.weight)
             visual.scene_vggt_projector = projector
         self.config.scene_vggt = True
-        self._scene_vggt_hook = install_adapter(self, processor.image_processor, checkpoint)
+        self.config.scene_vggt_mode = mode
+        self._scene_vggt_hook = install_adapter(self, processor.image_processor, checkpoint, mode)
 
 
-def install_adapter(model, image_processor, checkpoint):
+def install_adapter(model, image_processor, checkpoint, mode):
     visual = model.model.visual
     projector = visual.scene_vggt_projector
     config = model.config.vision_config
@@ -62,6 +72,26 @@ def install_adapter(model, image_processor, checkpoint):
     mean, std = image_processor.image_mean, image_processor.image_std
     if not image_processor.do_normalize or not image_processor.do_rescale:
         raise ValueError('VGGT fusion expects normalized, rescaled Qwen image patches')
+
+    def original_grid(_visual, args, kwargs):
+        pixels = args[0] if args else kwargs['hidden_states']
+        grid = kwargs.get('grid_thw', args[1] if len(args) > 1 else None)
+        if grid is None:
+            raise ValueError('Qwen visual grid metadata is missing')
+        sizes = grid.tolist()
+        if sum(t * h * w for t, h, w in sizes) == pixels.shape[0]:
+            # Swift calls the vision tower with a dummy image on text-only batches.
+            return None
+        original = sizes[::3]
+        expected_patch = [1, VGGT_GRID * merge, VGGT_GRID * merge]
+        if (len(sizes) % 3 or any(row != expected_patch for row in sizes[1::3])
+                or any(row != [1, merge, merge] for row in sizes[2::3])
+                or sum(t * h * w for t, h, w in original) != pixels.shape[0]):
+            raise ValueError('Invalid VGGT concatenation image grid')
+        grid = grid[::3].contiguous()
+        if len(args) > 1:
+            return (args[0], grid, *args[2:]), kwargs
+        return args, {**kwargs, 'grid_thw': grid}
 
     def fuse(_visual, args, kwargs, output):
         pixels = args[0] if args else kwargs['hidden_states']
@@ -83,20 +113,31 @@ def install_adapter(model, image_processor, checkpoint):
         with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16,
                                              enabled=pixels.is_cuda):
             layers, start = vggt(torch.cat(images)[:, None])
-            spatial = layers[-1][:, 0, start:].float()
-            spatial = spatial.reshape(len(images), 16, 16, 2048).permute(0, 3, 1, 2)
-            aligned = [
-                F.interpolate(feature[None], (h // merge, w // merge), mode='bilinear',
-                              align_corners=False)[0].flatten(1).T
-                for feature, (_, h, w) in zip(spatial, sizes)
-            ]
-        residual = projector(torch.cat(aligned).to(projector.weight.dtype))
-        if residual.shape != embeddings.shape:
-            raise RuntimeError(f'VGGT/Qwen image token mismatch: {residual.shape} vs {embeddings.shape}')
-        fused = embeddings + residual.to(embeddings.dtype)
+            final = layers[-1][:, 0]
+            spatial = final[:, start:].float()
+            if mode == 'addition':
+                spatial = spatial.reshape(len(images), VGGT_GRID, VGGT_GRID, 2048)
+                aligned = [
+                    F.interpolate(feature[None], (h // merge, w // merge), mode='bilinear',
+                                  align_corners=False)[0].flatten(1).T
+                    for feature, (_, h, w) in zip(spatial.permute(0, 3, 1, 2), sizes)
+                ]
+            else:
+                vggt_tokens = torch.cat((spatial, final[:, :1].float()), dim=1)
+        if mode == 'addition':
+            residual = projector(torch.cat(aligned).to(projector.weight.dtype))
+            if residual.shape != embeddings.shape:
+                raise RuntimeError(f'VGGT/Qwen image token mismatch: {residual.shape} vs {embeddings.shape}')
+            fused = embeddings + residual.to(embeddings.dtype)
+        else:
+            projected = projector(vggt_tokens.to(projector.weight.dtype)).to(embeddings.dtype)
+            per_image = embeddings.split([h * w // merge**2 for _, h, w in sizes])
+            fused = torch.cat([torch.cat((qwen, vggt)) for qwen, vggt in zip(per_image, projected)])
         if isinstance(output, torch.Tensor):
             return fused
         output.pooler_output = fused
         return output
 
+    if mode == 'concatenation':
+        visual.register_forward_pre_hook(original_grid, with_kwargs=True)
     return visual.register_forward_hook(fuse, with_kwargs=True)

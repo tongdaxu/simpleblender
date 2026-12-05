@@ -63,6 +63,15 @@ def worker(job_path):
         error = ''
         try:
             _, inputs = prepare(row, Path(job['data_root']), processor)
+            if config.get('scene_vggt_mode') == 'concatenation':
+                from scene_vggt_tokens import expand_image_tokens
+
+                encoded = {key: inputs[key][0] for key in
+                           ('input_ids', 'attention_mask', 'mm_token_type_ids') if key in inputs}
+                encoded['image_grid_thw'] = inputs['image_grid_thw']
+                expand_image_tokens(encoded, model.config)
+                inputs['image_grid_thw'] = encoded.pop('image_grid_thw')
+                inputs.update({key: value.unsqueeze(0) for key, value in encoded.items()})
             inputs = inputs.to('cuda:0')
             with torch.inference_mode():
                 generated = model.generate(**inputs, max_new_tokens=job['max_tokens'],

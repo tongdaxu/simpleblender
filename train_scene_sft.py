@@ -9,6 +9,7 @@ from scene_validation import SceneValidationCallback
 class SceneSft(SwiftSft):
     vggt_checkpoint = None
     projector_only = False
+    vggt_mode = None
 
     def _prepare_model_tokenizer(self, **kwargs):
         if not self.vggt_checkpoint:
@@ -24,7 +25,14 @@ class SceneSft(SwiftSft):
         super()._prepare_model_tokenizer(auto_model_cls=SceneQwen38, **kwargs)
         if not isinstance(self.model, SceneQwen38):
             raise RuntimeError("The Swift loader did not instantiate SceneQwen38")
-        self.model.configure_vggt(self.vggt_checkpoint, self.processor)
+        self.model.configure_vggt(self.vggt_checkpoint, self.processor, self.vggt_mode)
+
+    def _prepare_template(self):
+        super()._prepare_template()
+        if self.vggt_checkpoint and self.model.config.scene_vggt_mode == "concatenation":
+            from scene_vggt_template import enable_vggt_concat
+
+            enable_vggt_concat(self.template)
 
     def train(self, trainer, *args, **kwargs):
         if self.vggt_checkpoint:
@@ -45,7 +53,11 @@ def main():
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--vggt-checkpoint", "--vggt_checkpoint")
     parser.add_argument("--vggt-projector-only", "--vggt_projector_only", action="store_true")
+    parser.add_argument("--vggt-mode", "--vggt_mode", choices=("addition", "concatenation"),
+                        help="VGGT fusion mode (default: checkpoint mode or addition)")
     settings, swift_args = parser.parse_known_args()
+    if settings.vggt_mode and not settings.vggt_checkpoint:
+        parser.error("--vggt-mode requires --vggt-checkpoint")
     if settings.vggt_projector_only and not settings.vggt_checkpoint:
         parser.error("--vggt-projector-only requires --vggt-checkpoint")
     if settings.vggt_checkpoint:
@@ -53,6 +65,7 @@ def main():
         checkpoint = str(Path(settings.vggt_checkpoint).expanduser().resolve(strict=True))
         SceneSft.vggt_checkpoint = checkpoint
         SceneSft.projector_only = settings.vggt_projector_only
+        SceneSft.vggt_mode = settings.vggt_mode
         os.environ["SCENE_SFT_VGGT_CHECKPOINT"] = checkpoint
     sys.argv[1:] = swift_args
     SceneSft().main()
