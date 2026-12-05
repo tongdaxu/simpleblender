@@ -1,24 +1,105 @@
-"""torchrun entry point for GRPO with scene validation."""
+"""torchrun entry point for GRPO with scene validation and optional VGGT."""
 
+import argparse
 import os
+import sys
+from pathlib import Path
 
 from swift.pipelines.train.rlhf import SwiftRLHF
 from scene_validation import SceneValidationCallback
 
 
 class SceneGRPO(SwiftRLHF):
+    vggt_checkpoint = None
+    vggt_mode = None
+
+    def _prepare_model_tokenizer(self):
+        if not self.vggt_checkpoint:
+            return super()._prepare_model_tokenizer()
+
+        from transformers.integrations import is_deepspeed_zero3_enabled
+        from scene_vggt import SceneQwen38
+
+        args = self.args
+        if (args.rlhf_type != 'grpo' or not args.use_vllm or args.vllm_mode != 'colocate'
+                or args.vllm_tensor_parallel_size != 1 or args.tuner_type != 'full'):
+            raise ValueError('VGGT GRPO requires full tuning and vLLM colocate with TP=1')
+        if (is_deepspeed_zero3_enabled() or getattr(args, 'offload_model', False)
+                or getattr(args, 'fsdp', None)):
+            raise ValueError('VGGT GRPO requires DDP or ZeRO-2 with model offload disabled')
+
+        normal_loader = args.get_model_processor
+
+        def load_model(**kwargs):
+            is_policy = 'model' not in kwargs
+            is_reference = args.ref_model is not None and kwargs.get('model') == args.ref_model
+            if is_policy or is_reference:
+                kwargs['auto_model_cls'] = SceneQwen38
+            model, processor = normal_loader(**kwargs)
+            if is_policy or is_reference:
+                if not isinstance(model, SceneQwen38) or not getattr(model.config, 'scene_vggt', False):
+                    raise ValueError('Start VGGT GRPO from VGGT SFT policy and reference checkpoints')
+                model.configure_vggt(self.vggt_checkpoint, processor, self.vggt_mode)
+            return model, processor
+
+        args.get_model_processor = load_model
+        try:
+            super()._prepare_model_tokenizer()
+        finally:
+            del args.get_model_processor
+        if self.ref_model is not None:
+            if self.ref_model.config.scene_vggt_mode != self.model.config.scene_vggt_mode:
+                raise ValueError('The policy and KL reference must use the same VGGT fusion mode')
+        elif getattr(args, 'beta', 0):
+            raise ValueError('Set --ref_model to the VGGT SFT checkpoint for nonzero beta')
+
+    def _prepare_template(self):
+        super()._prepare_template()
+        if self.vggt_checkpoint and self.model.config.scene_vggt_mode == 'concatenation':
+            from scene_vggt_template import enable_vggt_concat
+
+            enable_vggt_concat(self.template)
+
+    def run(self):
+        if self.vggt_checkpoint:
+            # Ignore the custom projector in the initial vLLM load. Swift's first
+            # rollout synchronizes the live policy weights before decoding.
+            training_args = self.args.training_args
+            options = dict(training_args.vllm_engine_kwargs or {})
+            if options.get('model_impl', 'auto') not in {'auto', 'vllm'}:
+                raise ValueError('VGGT GRPO uses the native vLLM Qwen backend')
+            overrides = dict(options.get('hf_overrides') or {})
+            overrides['architectures'] = ['Qwen3_5ForConditionalGeneration']
+            options.update(enable_mm_embeds=True, load_format='dummy',
+                           model_impl='vllm', hf_overrides=overrides)
+            training_args.vllm_engine_kwargs = options
+        return super().run()
 
     def train(self, trainer, *args, **kwargs):
+        if self.vggt_checkpoint:
+            from scene_vggt_rollout import install_vggt_rollout
 
-        if os.environ.get("SCENE_VAL_JSONL"):
-            trainer.add_callback(
-                SceneValidationCallback(trainer)
-            )
-
-        return super().train(
-            trainer, *args, **kwargs
-        )
+            self.model.model.visual.requires_grad_(False).eval()
+            install_vggt_rollout(trainer, self.model, self.processor)
+        if os.environ.get('SCENE_VAL_JSONL'):
+            trainer.add_callback(SceneValidationCallback(trainer))
+        return super().train(trainer, *args, **kwargs)
 
 
-if __name__ == "__main__":
+def main():
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument('--vggt-checkpoint', '--vggt_checkpoint')
+    parser.add_argument('--vggt-mode', '--vggt_mode', choices=('addition', 'concatenation'))
+    settings, swift_args = parser.parse_known_args()
+    if settings.vggt_mode and not settings.vggt_checkpoint:
+        parser.error('--vggt-mode requires --vggt-checkpoint')
+    if settings.vggt_checkpoint:
+        SceneGRPO.vggt_checkpoint = str(Path(settings.vggt_checkpoint).expanduser().resolve(strict=True))
+        SceneGRPO.vggt_mode = settings.vggt_mode
+        os.environ['SCENE_SFT_VGGT_CHECKPOINT'] = SceneGRPO.vggt_checkpoint
+    sys.argv[1:] = swift_args
     SceneGRPO().main()
+
+
+if __name__ == '__main__':
+    main()

@@ -4,7 +4,7 @@ from itertools import groupby
 VGGT_GRID = 16
 
 
-def expand_image_tokens(encoded, config):
+def expand_image_tokens(encoded, config, *, placeholder_only=False):
     grid = encoded.get('image_grid_thw')
     if grid is None:
         return
@@ -23,7 +23,8 @@ def expand_image_tokens(encoded, config):
     new_grid = []
     rows = iter(grid.tolist())
     cursor = 0
-    extra = [end, start, *([image] * VGGT_GRID**2), end, start, image]
+    patch_count = 1 if placeholder_only else VGGT_GRID**2
+    extra = [end, start, *([image] * patch_count), end, start, image]
     for token, run in groupby(ids, key=int):
         length = sum(1 for _ in run)
         stop = cursor + length
