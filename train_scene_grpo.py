@@ -17,16 +17,14 @@ class SceneGRPO(SwiftRLHF):
         if not self.vggt_checkpoint:
             return super()._prepare_model_tokenizer()
 
-        from transformers.integrations import is_deepspeed_zero3_enabled
         from scene_vggt import SceneQwen38
 
         args = self.args
         if (args.rlhf_type != 'grpo' or not args.use_vllm or args.vllm_mode != 'colocate'
                 or args.vllm_tensor_parallel_size != 1 or args.tuner_type != 'full'):
             raise ValueError('VGGT GRPO requires full tuning and vLLM colocate with TP=1')
-        if (is_deepspeed_zero3_enabled() or getattr(args, 'offload_model', False)
-                or getattr(args, 'fsdp', None)):
-            raise ValueError('VGGT GRPO requires DDP or ZeRO-2 with model offload disabled')
+        if getattr(args, 'offload_model', False) or getattr(args, 'fsdp', None):
+            raise ValueError('VGGT GRPO requires DDP or DeepSpeed with Swift model offload disabled')
 
         normal_loader = args.get_model_processor
 
