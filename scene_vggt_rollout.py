@@ -1,4 +1,6 @@
 """Feed the GRPO policy's fused visual embeddings to native vLLM Qwen."""
+from unittest.mock import patch
+
 import torch
 
 from scene_vggt_tokens import expand_image_tokens
@@ -44,6 +46,25 @@ def fused_request(inputs, policy, processor):
     ]}
 
 
+def add_precomputed_request(engine, add_request, request, generation_config, *args, **kwargs):
+    """Skip Qwen's pixel preprocessing for vLLM's embeddings-only dummy prompt."""
+    from transformers import BatchFeature
+
+    processor = engine.input_processor.input_preprocessor.renderer.get_mm_processor()
+    call_processor = processor._call_hf_processor
+    image_block = '<|vision_start|><|image_pad|><|vision_end|>'
+
+    def process(prompt, mm_data, mm_kwargs, tok_kwargs):
+        if not mm_data and image_block in prompt and not prompt.replace(image_block, '').strip():
+            # vLLM merges passthrough embeddings and grids after this call.
+            # The dummy text IDs are discarded by the mm-only path.
+            return BatchFeature({'input_ids': torch.empty((1, 0), dtype=torch.long)})
+        return call_processor(prompt, mm_data, mm_kwargs, tok_kwargs)
+
+    with patch.object(processor, '_call_hf_processor', process):
+        return add_request(request, generation_config, *args, **kwargs)
+
+
 def install_vggt_rollout(trainer, policy, processor):
     add_request = trainer.engine._add_request
 
@@ -61,6 +82,8 @@ def install_vggt_rollout(trainer, policy, processor):
                     f'Fused vLLM prompt ({length}) plus completion budget '
                     f'({generation_config.max_tokens}) exceeds context ({cap})'
                 )
+            return add_precomputed_request(trainer.engine.engine, add_request, request,
+                                           generation_config, *args, **kwargs)
         return add_request(request, generation_config, *args, **kwargs)
 
     load_weights = trainer._load_state_dict_to_vllm

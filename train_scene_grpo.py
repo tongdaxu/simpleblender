@@ -65,6 +65,15 @@ class SceneGRPO(SwiftRLHF):
             # Ignore the custom projector in the initial vLLM load. Swift's first
             # rollout synchronizes the live policy weights before decoding.
             training_args = self.args.training_args
+            if self.model.config.scene_vggt_mode == 'concatenation':
+                limits = dict(training_args.vllm_limit_mm_per_prompt or {})
+                if 'image' in limits:
+                    image_limit = limits['image']
+                    if isinstance(image_limit, int):
+                        limits['image'] = 3 * image_limit
+                    elif image_limit.get('count') is not None:
+                        limits['image'] = {**image_limit, 'count': 3 * image_limit['count']}
+                training_args.vllm_limit_mm_per_prompt = limits
             options = dict(training_args.vllm_engine_kwargs or {})
             if options.get('model_impl', 'auto') not in {'auto', 'vllm'}:
                 raise ValueError('VGGT GRPO uses the native vLLM Qwen backend')
