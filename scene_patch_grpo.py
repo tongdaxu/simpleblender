@@ -8,15 +8,24 @@ import torch
 GRID = 16
 
 
+def byte_level_decoder():
+    """Build the reversible byte alphabet used by Qwen's byte-level BPE."""
+    visible = [*range(33, 127), *range(161, 173), *range(174, 256)]
+    decoder = {chr(byte): byte for byte in visible}
+    escaped = (byte for byte in range(256) if byte not in visible)
+    decoder.update((chr(256 + i), byte) for i, byte in enumerate(escaped))
+    return decoder
+
+
+BYTE_LEVEL_DECODER = byte_level_decoder()
+
+
 def token_byte_spans(tokenizer, token_ids):
     """Recover sampled byte spans, even for noncanonical BPE segmentations."""
-    from transformers.models.gpt2.tokenization_gpt2 import bytes_to_unicode
-
-    inverse = {char: byte for byte, char in bytes_to_unicode().items()}
     specials = set(tokenizer.all_special_ids)
     pieces = tokenizer.convert_ids_to_tokens(token_ids)
     try:
-        raw = [b'' if token in specials else bytes(inverse[c] for c in piece)
+        raw = [b'' if token in specials else bytes(BYTE_LEVEL_DECODER[c] for c in piece)
                for token, piece in zip(token_ids, pieces, strict=True)]
     except (KeyError, TypeError):
         return None
