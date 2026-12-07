@@ -81,11 +81,12 @@ class SceneReward(ORM):
         folder.mkdir(parents=True, exist_ok=True)
         (folder/'candidate.txt').write_text(text, encoding='utf-8')
         try:
+            fast_mode = os.getenv('SCENE_PATCH_FAST_RENDER', '1')
             paths = render_scene(extract_python(text), folder, resolution=size,
                 blender_path=os.environ['SCENE_BLENDER'], samples=int(os.getenv('SCENE_RENDER_SAMPLES','8')),
                 timeout=int(os.getenv('SCENE_RENDER_TIMEOUT','120')),
                 rgb_only=not attribution and os.getenv('SCENE_RGB_ONLY','1') == '1',
-                **({'patch_grids': [16], 'attribution_only': os.getenv('SCENE_PATCH_FAST_RENDER', '1') == '1'} if attribution else {}),
+                **({'patch_grids': [16], 'attribution_only': fast_mode in ('1', '2'), 'combined_index': fast_mode == '2'} if attribution else {}),
                 threads=int(os.getenv('SCENE_BLENDER_THREADS','2')))
             with Image.open(paths['render']) as im:
                 result = im.convert('RGB')

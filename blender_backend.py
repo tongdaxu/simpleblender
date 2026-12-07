@@ -93,14 +93,14 @@ if cfg.get('rgb_only', False):
     bpy.ops.render.render(write_still=True)
     sys.exit(0)
 layer = bpy.context.view_layer
-layer.use_pass_z = True
-layer.use_pass_normal = True
+layer.use_pass_z = not cfg.get('combined_index')
+layer.use_pass_normal = not cfg.get('combined_index')
 layer.use_pass_object_index = True
 layer.update_render_passes()
 bpy.context.view_layer.update()
 for i, obj in enumerate((o for o in s.objects if o.type == 'MESH'), 1):
     obj.pass_index = min(i, 32767)
-# Blender 5 compositor: route one pass at a time to the group output.
+# Blender 5 compositor: route the main pass and optionally export index separately.
 tree = bpy.data.node_groups.new('Backend compositor', 'CompositorNodeTree')
 s.compositing_node_group = tree
 tree.interface.new_socket(name='Image', in_out='OUTPUT', socket_type='NodeSocketColor')
@@ -118,16 +118,6 @@ def render(name, socket, exr=False):
     s.render.image_settings.color_depth = '32' if exr else '8'
     s.render.filepath = str(out / name)
     bpy.ops.render.render(write_still=True)
-layer.material_override = None
-s.render.use_compositing = False
-s.render.use_sequencer = False
-s.render.filepath = str(out / 'render.png')
-bpy.ops.wm.save_as_mainfile(filepath=str(out / 'scene.blend'))
-bpy.ops.render.render(write_still=True)
-s.render.use_compositing = True
-if not cfg.get('attribution_only'):
-    render('depth.exr', r.outputs['Depth'], True)
-    render('_normal.exr', r.outputs['Normal'], True)
 index_socket = None
 for socket_name in ('Object Index', 'IndexOB'):
     candidate = r.outputs.get(socket_name)
@@ -135,8 +125,47 @@ for socket_name in ('Object Index', 'IndexOB'):
         index_socket = candidate
         break
 has_index = index_socket is not None
+layer.material_override = None
+s.render.use_compositing = False
+s.render.use_sequencer = False
+s.render.filepath = str(out / 'render.png')
+bpy.ops.wm.save_as_mainfile(filepath=str(out / 'scene.blend'))
+if cfg.get('combined_index'):
+    if not has_index:
+        raise RuntimeError('Spatial attribution requires the Object Index pass')
+    # Keep the main output as RGB PNG; write the raw index via a side output.
+    # A private directory avoids frame-number naming and stale-file ambiguity.
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='_index_', dir=str(out)) as tmp:
+        route(r.outputs['Image'])
+        index_out = tree.nodes.new('CompositorNodeOutputFile')
+        index_out.directory = tmp
+        index_out.file_name = 'index'
+        index_out.format.file_format = 'OPEN_EXR'
+        index_out.format.color_mode = 'RGB'
+        index_out.format.color_depth = '32'
+        index_out.save_as_render = False
+        index_out.file_output_items.clear()
+        index_out.file_output_items.new('RGBA', 'ObjectID')
+        tree.links.new(index_socket, index_out.inputs['ObjectID'])
+        s.render.use_compositing = True
+        print('Rendering RGB + Object Index together', flush=True)
+        bpy.ops.render.render(write_still=True)
+        files = list(Path(tmp).rglob('*.exr'))
+        if len(files) != 1:
+            raise RuntimeError(f'Expected one Object Index EXR, got {files}')
+        files[0].replace(out / '_index.exr')
+        tree.nodes.remove(index_out)
+    # Reuse the original reader/export path below without another render.
+else:
+    bpy.ops.render.render(write_still=True)
+s.render.use_compositing = True
+if not cfg.get('attribution_only'):
+    render('depth.exr', r.outputs['Depth'], True)
+    render('_normal.exr', r.outputs['Normal'], True)
 if has_index:
-    render('_index.exr', index_socket, True)
+    if not cfg.get('combined_index'):
+        render('_index.exr', index_socket, True)
 else:
     print('Object index pass unavailable; using depth and normal contours.', flush=True)
 if not cfg.get('attribution_only'):
@@ -207,12 +236,14 @@ for name in ('_normal.exr','_index.exr'):
 def render_scene(script: str, output_dir, resolution=(512, 512), *,
                  blender_path='blender', samples=32, ao_distance=1.0,
                  depth_edge_threshold=0.03, normal_edge_threshold=0.6,
-                 timeout=900, rgb_only=False, threads=None, patch_grids=None, attribution_only=False):
+                 timeout=900, rgb_only=False, threads=None, patch_grids=None, attribution_only=False, combined_index=False):
     """Execute trusted geometry code and return absolute output paths as strings.
 
     script is Python source, not a filename. Blender 5.x and NumPy compatible with its Python are required.
     Optional package directory: BLENDER_PYTHON_PACKAGES (default ~/.blender_packages). Use a separate output directory for each concurrent call.
     """
+    if combined_index and not attribution_only:
+        raise ValueError("combined_index requires attribution_only=True")
     if attribution_only and (not patch_grids or rgb_only):
         raise ValueError("attribution_only requires patch_grids and rgb_only=False")
     ast.parse(script)
@@ -241,7 +272,7 @@ def render_scene(script: str, output_dir, resolution=(512, 512), *,
     Path(paths['script']).write_text(script, encoding='utf-8')
     runner = out/'_render_runner.py'; runner.write_text(_RUNNER, encoding='utf-8')
     config = out/'_render_config.json'
-    config.write_text(json.dumps(dict(rgb_only=rgb_only, attribution_only=attribution_only, patch_grids=patch_grids, provenance_module_dir=str(Path(__file__).resolve().parent), output_dir=str(out), resolution=resolution, samples=samples, ao_distance=ao_distance, depth_edge_threshold=depth_edge_threshold, normal_edge_threshold=normal_edge_threshold)))
+    config.write_text(json.dumps(dict(rgb_only=rgb_only, attribution_only=attribution_only, combined_index=combined_index, patch_grids=patch_grids, provenance_module_dir=str(Path(__file__).resolve().parent), output_dir=str(out), resolution=resolution, samples=samples, ao_distance=ao_distance, depth_edge_threshold=depth_edge_threshold, normal_edge_threshold=normal_edge_threshold)))
     import os
     env = os.environ.copy()
     for key in ('OPENAI_API_KEY','GH_TOKEN','GITHUB_TOKEN','COPILOT_GITHUB_TOKEN'):
