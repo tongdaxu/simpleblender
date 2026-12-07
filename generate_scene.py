@@ -261,6 +261,7 @@ def main(args):
                     depth_edge_threshold=args.depth_edge_threshold,
                     normal_edge_threshold=args.normal_edge_threshold,
                     timeout=args.timeout,
+                    patch_grids=getattr(args, "patch_grids", None),
                 )
             except (RuntimeError, OSError, SyntaxError, subprocess.TimeoutExpired) as exc:
                 outputs = None
@@ -324,6 +325,8 @@ def main(args):
 if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
+    parser.add_argument('--patch-grids', nargs='+', type=int, default=None,
+                        help='Export code attribution at square patch grids, e.g. 4 8 16')
 
     parser.add_argument(
         "--prompt",

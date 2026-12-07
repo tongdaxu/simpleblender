@@ -1,4 +1,5 @@
 """VGGT-Omega feature fusion for the HF Qwen image path."""
+from contextlib import nullcontext
 from functools import lru_cache
 
 import torch
@@ -39,6 +40,43 @@ class SceneQwen38(Qwen3_5ForConditionalGeneration):
         super().__init__(config)
         if getattr(config, 'scene_vggt', False):
             self.model.visual.scene_vggt_projector = self.new_projector()
+
+    @classmethod
+    def from_pretrained(cls, pretrained_model_name_or_path, *args, config=None,
+                        enable_scene_vggt=False, scene_vggt_mode=None, **kwargs):
+        fresh = False
+        if enable_scene_vggt:
+            if config is None:
+                raise ValueError('VGGT SFT requires the Qwen config from the Swift loader')
+            saved = getattr(config, 'scene_vggt', False)
+            saved_mode = getattr(config, 'scene_vggt_mode', 'addition')
+            if saved and scene_vggt_mode is not None and scene_vggt_mode != saved_mode:
+                raise ValueError(f'Checkpoint uses VGGT mode {saved_mode}, received {scene_vggt_mode}')
+            config.scene_vggt = True
+            config.scene_vggt_mode = scene_vggt_mode or saved_mode
+            fresh = not saved
+
+        loaded = super().from_pretrained(pretrained_model_name_or_path, *args, config=config, **kwargs)
+        if fresh:
+            model = loaded[0] if isinstance(loaded, tuple) else loaded
+            model.initialize_vggt_projector()
+        return loaded
+
+    def initialize_vggt_projector(self):
+        projector = self.model.visual.scene_vggt_projector
+        weight = projector.weight
+        partitioned = hasattr(weight, 'ds_id')
+        context = nullcontext()
+        if partitioned:
+            from deepspeed import zero
+
+            context = zero.GatheredParameters([weight], modifier_rank=0)
+        with context:
+            if not partitioned or torch.distributed.get_rank() == 0:
+                if self.config.scene_vggt_mode == 'addition':
+                    nn.init.zeros_(weight)
+                else:
+                    projector.reset_parameters()
 
     def new_projector(self):
         return nn.Linear(2048, self.config.text_config.hidden_size, bias=False)

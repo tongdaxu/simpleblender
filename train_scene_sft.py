@@ -15,14 +15,13 @@ class SceneSft(SwiftSft):
         if not self.vggt_checkpoint:
             return super()._prepare_model_tokenizer(**kwargs)
 
-        from transformers.integrations import is_deepspeed_zero3_enabled
         from scene_vggt import SceneQwen38
 
-        if is_deepspeed_zero3_enabled():
-            raise ValueError("Use DDP or ZeRO-2 for VGGT SFT")
         if self.args.tuner_type != "full" or self.args.tuner_backend == "unsloth":
             raise ValueError("VGGT SFT requires the standard Swift loader and --tuner_type full")
-        super()._prepare_model_tokenizer(auto_model_cls=SceneQwen38, **kwargs)
+        model_kwargs = dict(kwargs.pop("model_kwargs", None) or {})
+        model_kwargs.update(enable_scene_vggt=True, scene_vggt_mode=self.vggt_mode)
+        super()._prepare_model_tokenizer(auto_model_cls=SceneQwen38, model_kwargs=model_kwargs, **kwargs)
         if not isinstance(self.model, SceneQwen38):
             raise RuntimeError("The Swift loader did not instantiate SceneQwen38")
         self.model.configure_vggt(self.vggt_checkpoint, self.processor, self.vggt_mode)
@@ -36,6 +35,11 @@ class SceneSft(SwiftSft):
 
     def train(self, trainer, *args, **kwargs):
         if self.vggt_checkpoint:
+            plugin = trainer.accelerator.state.deepspeed_plugin
+            if plugin is not None and plugin.zero_stage == 3:
+                zero_config = plugin.deepspeed_config["zero_optimization"]
+                zero_config.pop("gather_16bit_weights_on_model_save", None)
+                zero_config["stage3_gather_16bit_weights_on_model_save"] = True
             if self.projector_only:
                 self.model.requires_grad_(False)
             self.model.model.visual.scene_vggt_projector.requires_grad_(True)

@@ -27,7 +27,12 @@ cfg = json.loads(Path(sys.argv[sys.argv.index('--') + 1]).read_text())
 out = Path(cfg['output_dir'])
 bpy.ops.wm.read_factory_settings(use_empty=True)
 source = out / 'scene.py'
-exec(compile(source.read_text(), str(source), 'exec'), {'__name__': '__main__', '__file__': str(source)})
+if cfg.get('patch_grids'):
+    sys.path.insert(0, cfg['provenance_module_dir'])
+    from scene_provenance import execute_traced, export_attribution
+    provenance, executed = execute_traced(source)
+else:
+    exec(compile(source.read_text(), str(source), 'exec'), {'__name__': '__main__', '__file__': str(source)})
 s = bpy.context.scene
 if s.camera is None:
     raise RuntimeError('Scene script must set bpy.context.scene.camera')
@@ -122,8 +127,13 @@ bpy.ops.render.render(write_still=True)
 s.render.use_compositing = True
 render('depth.exr', r.outputs['Depth'], True)
 render('_normal.exr', r.outputs['Normal'], True)
-index_socket = r.outputs.get('IndexOB')
-has_index = index_socket is not None and index_socket.enabled
+index_socket = None
+for socket_name in ('Object Index', 'IndexOB'):
+    candidate = r.outputs.get(socket_name)
+    if candidate is not None and candidate.enabled:
+        index_socket = candidate
+        break
+has_index = index_socket is not None
 if has_index:
     render('_index.exr', index_socket, True)
 else:
@@ -161,6 +171,10 @@ def save_gray(name, gray):
 d = read('depth.exr')[:,:,0]
 n = read('_normal.exr')[:,:,:3]
 i = read('_index.exr')[:,:,0] if has_index else np.zeros_like(d)
+if cfg.get('patch_grids'):
+    if not has_index:
+        raise RuntimeError('Spatial attribution requires the Object Index pass')
+    export_attribution(out, s, provenance, executed, i, cfg['patch_grids'])
 valid = np.isfinite(d) & (d > 0) & (d < s.camera.data.clip_end)
 normalized = np.zeros_like(d)
 if valid.any():
@@ -183,7 +197,7 @@ for name in ('_normal.exr','_index.exr'):
 def render_scene(script: str, output_dir, resolution=(512, 512), *,
                  blender_path='blender', samples=32, ao_distance=1.0,
                  depth_edge_threshold=0.03, normal_edge_threshold=0.6,
-                 timeout=900, rgb_only=False, threads=None):
+                 timeout=900, rgb_only=False, threads=None, patch_grids=None):
     """Execute trusted geometry code and return absolute output paths as strings.
 
     script is Python source, not a filename. Blender 5.x and NumPy compatible with its Python are required.
@@ -196,6 +210,14 @@ def render_scene(script: str, output_dir, resolution=(512, 512), *,
     if samples < 1 or ao_distance <= 0: raise ValueError('Invalid render settings')
     out = Path(output_dir).resolve(); out.mkdir(parents=True, exist_ok=True)
     names = dict(script='scene.py', blend='scene.blend', render='render.png', ao='ao.png', contour='contour.png', depth='depth.png', depth_raw='depth.exr', log='blender.log')
+    if patch_grids:
+        if rgb_only:
+            raise ValueError('patch_grids requires rgb_only=False')
+        patch_grids = sorted(set(int(g) for g in patch_grids))
+        if any(g < 1 or g > min(resolution) for g in patch_grids):
+            raise ValueError('patch grid must be between 1 and min(resolution)')
+        names.update(instance_id='instance_id.npy', provenance='provenance.json',
+                     patch_attribution='patch_attribution.npz')
     if rgb_only: names = {k:v for k,v in names.items() if k in ("script", "render", "log")}
     paths = {k: str(out/v) for k,v in names.items()}
     for k,p in paths.items():
@@ -205,7 +227,7 @@ def render_scene(script: str, output_dir, resolution=(512, 512), *,
     Path(paths['script']).write_text(script, encoding='utf-8')
     runner = out/'_render_runner.py'; runner.write_text(_RUNNER, encoding='utf-8')
     config = out/'_render_config.json'
-    config.write_text(json.dumps(dict(rgb_only=rgb_only, output_dir=str(out), resolution=resolution, samples=samples, ao_distance=ao_distance, depth_edge_threshold=depth_edge_threshold, normal_edge_threshold=normal_edge_threshold)))
+    config.write_text(json.dumps(dict(rgb_only=rgb_only, patch_grids=patch_grids, provenance_module_dir=str(Path(__file__).resolve().parent), output_dir=str(out), resolution=resolution, samples=samples, ao_distance=ao_distance, depth_edge_threshold=depth_edge_threshold, normal_edge_threshold=normal_edge_threshold)))
     import os
     env = os.environ.copy()
     for key in ('OPENAI_API_KEY','GH_TOKEN','GITHUB_TOKEN','COPILOT_GITHUB_TOKEN'):
