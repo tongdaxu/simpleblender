@@ -2,6 +2,7 @@
 import ast
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from collections import defaultdict
@@ -25,6 +26,13 @@ def execute_traced(source):
             old = spans.get(line)
             if old is None or end - n.lineno < old[1] - old[0]:
                 spans[line] = (n.lineno, end)
+    mode = os.environ.get('SCENE_PROVENANCE_DEPENDENCIES', 'backward').lower()
+    if mode not in ('direct', 'backward'):
+        raise ValueError('SCENE_PROVENANCE_DEPENDENCIES must be direct or backward')
+    dependencies = None
+    if mode == 'backward':
+        from scene_dependencies import BackwardDependencies
+        dependencies = BackwardDependencies(tree, spans, str(source))
     history = defaultdict(set)
     mesh_history = defaultdict(set)
     material_history = defaultdict(set)
@@ -80,6 +88,9 @@ def execute_traced(source):
             return None
         if event in ('line', 'return', 'exception', 'call'):
             flush()
+            if dependencies is not None:
+                dependencies.trace(frame, event, arg)
+                previous = dependencies.active_stack(frame)
             if event == 'line':
                 stack = []
                 while frame:
@@ -87,7 +98,8 @@ def execute_traced(source):
                         span = spans.get(frame.f_lineno, (frame.f_lineno, frame.f_lineno))
                         stack.append(span)
                     frame = frame.f_back
-                previous = tuple(stack)
+                if dependencies is None:
+                    previous = tuple(stack)
                 executed.update(stack)
         return trace
 
@@ -132,7 +144,8 @@ def execute_traced(source):
         for slot in o.material_slots:
             if slot.material:
                 items.update(material_history[slot.material.as_pointer()])
-        result[o.as_pointer()] = expand(items)
+        result[o.as_pointer()] = (dependencies.expand(items) if dependencies is not None
+                                  else expand(items))
     return result, sorted(executed)
 
 
