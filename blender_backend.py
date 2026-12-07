@@ -125,8 +125,9 @@ s.render.filepath = str(out / 'render.png')
 bpy.ops.wm.save_as_mainfile(filepath=str(out / 'scene.blend'))
 bpy.ops.render.render(write_still=True)
 s.render.use_compositing = True
-render('depth.exr', r.outputs['Depth'], True)
-render('_normal.exr', r.outputs['Normal'], True)
+if not cfg.get('attribution_only'):
+    render('depth.exr', r.outputs['Depth'], True)
+    render('_normal.exr', r.outputs['Normal'], True)
 index_socket = None
 for socket_name in ('Object Index', 'IndexOB'):
     candidate = r.outputs.get(socket_name)
@@ -138,18 +139,19 @@ if has_index:
     render('_index.exr', index_socket, True)
 else:
     print('Object index pass unavailable; using depth and normal contours.', flush=True)
-# AO shader is independent of lighting and original material colors.
-ao = bpy.data.materials.new('Backend AO')
-ao.use_nodes = True
-t = ao.node_tree; t.nodes.clear()
-a = t.nodes.new('ShaderNodeAmbientOcclusion')
-a.inputs['Distance'].default_value = cfg['ao_distance']
-e = t.nodes.new('ShaderNodeEmission')
-t.links.new(a.outputs['AO'], e.inputs['Color'])
-t.links.new(e.outputs[0], t.nodes.new('ShaderNodeOutputMaterial').inputs['Surface'])
-layer.material_override = ao
-render('ao.png', r.outputs['Image'])
-layer.material_override = None
+if not cfg.get('attribution_only'):
+    # AO shader is independent of lighting and original material colors.
+    ao = bpy.data.materials.new('Backend AO')
+    ao.use_nodes = True
+    t = ao.node_tree; t.nodes.clear()
+    a = t.nodes.new('ShaderNodeAmbientOcclusion')
+    a.inputs['Distance'].default_value = cfg['ao_distance']
+    e = t.nodes.new('ShaderNodeEmission')
+    t.links.new(a.outputs['AO'], e.inputs['Color'])
+    t.links.new(e.outputs[0], t.nodes.new('ShaderNodeOutputMaterial').inputs['Surface'])
+    layer.material_override = ao
+    render('ao.png', r.outputs['Image'])
+    layer.material_override = None
 # Read raw EXR passes in linear space and derive depth/contours.
 w,h = cfg['resolution']
 def read(name):
@@ -168,6 +170,14 @@ def save_gray(name, gray):
     im.file_format = 'PNG'
     im.save()
     bpy.data.images.remove(im)
+if cfg.get('attribution_only'):
+    if not has_index:
+        raise RuntimeError('Spatial attribution requires the Object Index pass')
+    i = read('_index.exr')[:,:,0]
+    export_attribution(out, s, provenance, executed, i, cfg['patch_grids'])
+    (out / '_index.exr').unlink(missing_ok=True)
+    sys.exit(0)
+
 d = read('depth.exr')[:,:,0]
 n = read('_normal.exr')[:,:,:3]
 i = read('_index.exr')[:,:,0] if has_index else np.zeros_like(d)
@@ -197,12 +207,14 @@ for name in ('_normal.exr','_index.exr'):
 def render_scene(script: str, output_dir, resolution=(512, 512), *,
                  blender_path='blender', samples=32, ao_distance=1.0,
                  depth_edge_threshold=0.03, normal_edge_threshold=0.6,
-                 timeout=900, rgb_only=False, threads=None, patch_grids=None):
+                 timeout=900, rgb_only=False, threads=None, patch_grids=None, attribution_only=False):
     """Execute trusted geometry code and return absolute output paths as strings.
 
     script is Python source, not a filename. Blender 5.x and NumPy compatible with its Python are required.
     Optional package directory: BLENDER_PYTHON_PACKAGES (default ~/.blender_packages). Use a separate output directory for each concurrent call.
     """
+    if attribution_only and (not patch_grids or rgb_only):
+        raise ValueError("attribution_only requires patch_grids and rgb_only=False")
     ast.parse(script)
     if isinstance(resolution, int): resolution = (resolution, resolution)
     if len(resolution) != 2 or any(not isinstance(x,int) or x <= 0 for x in resolution):
@@ -224,10 +236,12 @@ def render_scene(script: str, output_dir, resolution=(512, 512), *,
         if k != 'script': Path(p).unlink(missing_ok=True)
     for name in ('_normal.exr', '_index.exr'):
         (out / name).unlink(missing_ok=True)
+    if attribution_only:
+        paths = {k:v for k,v in paths.items() if k not in ('ao', 'contour', 'depth', 'depth_raw')}
     Path(paths['script']).write_text(script, encoding='utf-8')
     runner = out/'_render_runner.py'; runner.write_text(_RUNNER, encoding='utf-8')
     config = out/'_render_config.json'
-    config.write_text(json.dumps(dict(rgb_only=rgb_only, patch_grids=patch_grids, provenance_module_dir=str(Path(__file__).resolve().parent), output_dir=str(out), resolution=resolution, samples=samples, ao_distance=ao_distance, depth_edge_threshold=depth_edge_threshold, normal_edge_threshold=normal_edge_threshold)))
+    config.write_text(json.dumps(dict(rgb_only=rgb_only, attribution_only=attribution_only, patch_grids=patch_grids, provenance_module_dir=str(Path(__file__).resolve().parent), output_dir=str(out), resolution=resolution, samples=samples, ao_distance=ao_distance, depth_edge_threshold=depth_edge_threshold, normal_edge_threshold=normal_edge_threshold)))
     import os
     env = os.environ.copy()
     for key in ('OPENAI_API_KEY','GH_TOKEN','GITHUB_TOKEN','COPILOT_GITHUB_TOKEN'):

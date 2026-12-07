@@ -85,7 +85,7 @@ class SceneReward(ORM):
                 blender_path=os.environ['SCENE_BLENDER'], samples=int(os.getenv('SCENE_RENDER_SAMPLES','8')),
                 timeout=int(os.getenv('SCENE_RENDER_TIMEOUT','120')),
                 rgb_only=not attribution and os.getenv('SCENE_RGB_ONLY','1') == '1',
-                **({'patch_grids': [16]} if attribution else {}),
+                **({'patch_grids': [16], 'attribution_only': os.getenv('SCENE_PATCH_FAST_RENDER', '1') == '1'} if attribution else {}),
                 threads=int(os.getenv('SCENE_BLENDER_THREADS','2')))
             with Image.open(paths['render']) as im:
                 result = im.convert('RGB')
