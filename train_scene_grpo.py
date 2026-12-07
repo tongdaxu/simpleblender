@@ -94,6 +94,10 @@ class SceneGRPO(SwiftRLHF):
             from scene_patch_grpo import install_patch_grpo
 
             install_patch_grpo(trainer, self.patch_grpo_weight)
+        if os.getenv('SCENE_ASYNC_REWARD', '0') == '1':
+            from scene_async_reward import install_async_reward
+
+            install_async_reward(trainer)
         if os.environ.get('SCENE_VAL_JSONL'):
             trainer.add_callback(SceneValidationCallback(trainer))
         return super().train(trainer, *args, **kwargs)

@@ -44,7 +44,7 @@ def load_dino(model_name, device):
 
         model = AutoModel.from_pretrained(
             model_name,
-            torch_dtype=torch.bfloat16,
+            torch_dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
         )
 
         model = model.to(device)
@@ -161,8 +161,7 @@ class SceneReward(ORM):
     def load_dino(self):
         if self.dino is None:
             from transformers import AutoImageProcessor, AutoModel
-            local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-            device = torch.device(f"cuda:{local_rank}")
+            device = self.device
 
             self.processor, self.dino = load_dino(
                 "facebook/dinov2-base",
@@ -200,8 +199,8 @@ class SceneReward(ORM):
             return self.patch_features([im.convert('RGB')])[0]
 
     def collect_patch_rewards(self, results, batch_size):
-        self.patch_records = [None] * len(results)
-        indices = [i for i, result in enumerate(results) if result.pop('patch_ready')
+        records = [None] * len(results)
+        indices = [i for i, result in enumerate(results) if result.pop('patch_ready', False)
                    and (result['folder'] / 'original' / 'patch_attribution.npz').is_file()
                    and (result['folder'] / 'original' / 'provenance.json').is_file()]
         for start in range(0, len(indices), batch_size):
@@ -210,24 +209,36 @@ class SceneReward(ORM):
             for i, feature in zip(batch, features):
                 result = results[i]
                 scores = (self.source_patches(result['source']) * feature).sum(-1).clamp(-1, 1)
-                self.patch_records[i] = (scores.numpy(), result['folder'] / 'original')
+                records[i] = (scores.numpy(), result['folder'] / 'original')
+        return records
+
+    @staticmethod
+    def task_key(text, path):
+        if not isinstance(text, str) or not isinstance(path, str):
+            raise TypeError('Expected text completions and source_image path strings')
+        return text.rsplit('</think>', 1)[-1].strip(), path
 
     def __call__(self, completions, source_image=None, images=None, **kwargs):
         if source_image is None:
             if images is None: raise ValueError('Reward requires source_image or images column')
             source_image = [x[0] for x in images]
         if len(source_image) != len(completions): raise ValueError('Completion/image alignment mismatch')
-        batch = self.root / f'rank_{self.rank:03d}' / uuid.uuid4().hex
-        tasks = []
-        for i, (text, path) in enumerate(zip(completions, source_image)):
-            if not isinstance(text, str): raise TypeError('Expected text completions from MS-Swift')
-            if not isinstance(path, str): raise TypeError('Expected source_image path strings; preserve custom columns')
-            tasks.append((text.rsplit('</think>',1)[-1].strip(), path, batch/f'{i:04d}'))
-        t0 = time.perf_counter()
-        with ThreadPoolExecutor(max_workers=self.workers) as pool:
-            results = list(pool.map(self.evaluate_render, tasks))
-        render_wall = time.perf_counter()-t0
-        t0 = time.perf_counter()
+        keys = [self.task_key(text, path) for text, path in zip(completions, source_image)]
+        pipeline = getattr(self, '_async_pipeline', None)
+        if pipeline is not None:
+            rewards, records = pipeline.collect(keys)
+        else:
+            batch = self.root / f'rank_{self.rank:03d}' / uuid.uuid4().hex
+            tasks = [(text, path, batch/f'{i:04d}') for i, (text, path) in enumerate(keys)]
+            with ThreadPoolExecutor(max_workers=self.workers) as pool:
+                results = list(pool.map(self.evaluate_render, tasks))
+            rewards, records = self.score_results(results)
+        if self.patch_grpo_enabled:
+            self.patch_records = records
+        return rewards
+
+    def score_results(self, results):
+        """Score a microbatch without mutating the rollout's patch_records."""
         scores = [0.0]*len(results)
         valid = [i for i,r in enumerate(results) if r['final_success']]
         bs = int(os.getenv('SCENE_DINO_BATCH','8'))
@@ -236,9 +247,7 @@ class SceneReward(ORM):
             feats = self.features([results[i]['chosen'] for i in ids])
             for i, feat in zip(ids, feats):
                 scores[i] = float(torch.dot(self.source_feature(results[i]['source']), feat).clamp(-1,1))
-        if self.patch_grpo_enabled:
-            self.collect_patch_rewards(results, bs)
-        dino_wall = time.perf_counter()-t0
+        records = self.collect_patch_rewards(results, bs) if self.patch_grpo_enabled else [None] * len(results)
         rewards = []
         for r, cosine in zip(results,scores):
             corr = 0.0 if r['original_success'] else -0.1
@@ -247,6 +256,6 @@ class SceneReward(ORM):
             folder = r.pop('folder'); r.pop('chosen')
             r.update(R_corr=corr,R_cos=cosine,reward=reward)
             (folder/'result.json').write_text(json.dumps(r,indent=2))
-        return rewards
+        return rewards, records
 
 orms['scene_reward'] = SceneReward
