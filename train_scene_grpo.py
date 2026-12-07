@@ -1,6 +1,7 @@
 """torchrun entry point for GRPO with scene validation and optional VGGT."""
 
 import argparse
+import math
 import os
 import sys
 from pathlib import Path
@@ -12,6 +13,7 @@ from scene_validation import SceneValidationCallback
 class SceneGRPO(SwiftRLHF):
     vggt_checkpoint = None
     vggt_mode = None
+    patch_grpo_weight = 0.0
 
     def _prepare_model_tokenizer(self):
         if not self.vggt_checkpoint:
@@ -88,6 +90,10 @@ class SceneGRPO(SwiftRLHF):
 
             self.model.model.visual.requires_grad_(False).eval()
             install_vggt_rollout(trainer, self.model, self.processor)
+        if self.patch_grpo_weight:
+            from scene_patch_grpo import install_patch_grpo
+
+            install_patch_grpo(trainer, self.patch_grpo_weight)
         if os.environ.get('SCENE_VAL_JSONL'):
             trainer.add_callback(SceneValidationCallback(trainer))
         return super().train(trainer, *args, **kwargs)
@@ -97,7 +103,12 @@ def main():
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument('--vggt-checkpoint', '--vggt_checkpoint')
     parser.add_argument('--vggt-mode', '--vggt_mode', choices=('addition', 'concatenation'))
+    parser.add_argument('--patch-grpo-weight', '--patch_grpo_weight', type=float, default=0.0,
+                        help='Add this weight times the spatial token advantage to standard GRPO')
     settings, swift_args = parser.parse_known_args()
+    if not math.isfinite(settings.patch_grpo_weight) or settings.patch_grpo_weight < 0:
+        parser.error('--patch-grpo-weight must be finite and nonnegative')
+    SceneGRPO.patch_grpo_weight = settings.patch_grpo_weight
     if settings.vggt_mode and not settings.vggt_checkpoint:
         parser.error('--vggt-mode requires --vggt-checkpoint')
     if settings.vggt_checkpoint:

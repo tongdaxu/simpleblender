@@ -73,17 +73,19 @@ class SceneReward(ORM):
         self.device = torch.device(device)
         self.dino_dtype = torch.bfloat16 if self.device.type == 'cuda' else torch.float32
         self.dino = None
+        self.patch_grpo_enabled = False
         if os.getenv('SCENE_ALLOW_EXECUTION') != '1':
             raise RuntimeError('Configure isolated Blender execution before setting SCENE_ALLOW_EXECUTION=1')
 
-    def render(self, text, folder, size):
+    def render(self, text, folder, size, *, attribution=False):
         folder.mkdir(parents=True, exist_ok=True)
         (folder/'candidate.txt').write_text(text, encoding='utf-8')
         try:
             paths = render_scene(extract_python(text), folder, resolution=size,
                 blender_path=os.environ['SCENE_BLENDER'], samples=int(os.getenv('SCENE_RENDER_SAMPLES','8')),
                 timeout=int(os.getenv('SCENE_RENDER_TIMEOUT','120')),
-                rgb_only=os.getenv('SCENE_RGB_ONLY','1') == '1',
+                rgb_only=not attribution and os.getenv('SCENE_RGB_ONLY','1') == '1',
+                **({'patch_grids': [16]} if attribution else {}),
                 threads=int(os.getenv('SCENE_BLENDER_THREADS','2')))
             with Image.open(paths['render']) as im:
                 result = im.convert('RGB')
@@ -101,7 +103,14 @@ class SceneReward(ORM):
         ref.save(folder/'reference.png')
         (folder/'code_before_repair.py').write_text(text, encoding='utf-8')
         t0 = time.perf_counter()
-        original, error = self.render(text, folder/'original', ref.size)
+        original_dir = folder / 'original'
+        attribute = self.patch_grpo_enabled and min(ref.size) >= 16
+        original, error = self.render(text, original_dir, ref.size, attribution=attribute)
+        patch_ready = attribute and original is not None
+        if attribute and original is None:
+            # Preserve the baseline render/repair reward if attribution fails.
+            original, error = self.render(text, folder/'original_scalar_fallback', ref.size)
+
         timings = dict(original_render=time.perf_counter()-t0, copilot=0.0, repaired_render=0.0)
         chosen, candidate = original, text
         repair_error = ''
@@ -141,8 +150,12 @@ class SceneReward(ORM):
         white = Image.new('RGB', ref.size, 'white')
         (original if original is not None else white).save(folder/'original_render.png')
         (chosen if chosen is not None else white).save(folder/'repaired_render.png')
-        return dict(source=source, folder=folder, chosen=chosen, original_success=original is not None,
-                    final_success=chosen is not None, repair_attempts=attempts, timings=timings, error=error, repair_error=repair_error)
+        result = dict(source=source, folder=folder, chosen=chosen, original_success=original is not None,
+                      final_success=chosen is not None, repair_attempts=attempts, timings=timings,
+                      error=error, repair_error=repair_error)
+        if self.patch_grpo_enabled:
+            result['patch_ready'] = patch_ready
+        return result
 
     def load_dino(self):
         if self.dino is None:
@@ -164,6 +177,39 @@ class SceneReward(ORM):
     @lru_cache(maxsize=4096)
     def source_feature(self, path):
         with Image.open(path) as im: return self.features([im.convert('RGB')])[0]
+
+    @torch.inference_mode()
+    def patch_features(self, images):
+        self.load_dino()
+        size = self.dino.config.patch_size * 16
+        # Resize the entire frame so the DINO grid and Blender attribution
+        # share the same top-left origin; the scalar reward keeps its transform.
+        resized = [image.resize((size, size), Image.Resampling.BICUBIC) for image in images]
+        inputs = self.processor(images=resized, do_resize=False, do_center_crop=False,
+                                return_tensors='pt').to(self.device)
+        inputs = {k: v.to(self.dino_dtype) if v.is_floating_point() else v for k, v in inputs.items()}
+        features = self.dino(**inputs).last_hidden_state[:, -256:].float()
+        if features.shape[1] != 256:
+            raise ValueError('Expected a 16 x 16 DINO patch grid')
+        return F.normalize(features, dim=-1).cpu()
+
+    @lru_cache(maxsize=128)
+    def source_patches(self, path):
+        with Image.open(path) as im:
+            return self.patch_features([im.convert('RGB')])[0]
+
+    def collect_patch_rewards(self, results, batch_size):
+        self.patch_records = [None] * len(results)
+        indices = [i for i, result in enumerate(results) if result.pop('patch_ready')
+                   and (result['folder'] / 'original' / 'patch_attribution.npz').is_file()
+                   and (result['folder'] / 'original' / 'provenance.json').is_file()]
+        for start in range(0, len(indices), batch_size):
+            batch = indices[start:start+batch_size]
+            features = self.patch_features([results[i]['chosen'] for i in batch])
+            for i, feature in zip(batch, features):
+                result = results[i]
+                scores = (self.source_patches(result['source']) * feature).sum(-1).clamp(-1, 1)
+                self.patch_records[i] = (scores.numpy(), result['folder'] / 'original')
 
     def __call__(self, completions, source_image=None, images=None, **kwargs):
         if source_image is None:
@@ -189,6 +235,8 @@ class SceneReward(ORM):
             feats = self.features([results[i]['chosen'] for i in ids])
             for i, feat in zip(ids, feats):
                 scores[i] = float(torch.dot(self.source_feature(results[i]['source']), feat).clamp(-1,1))
+        if self.patch_grpo_enabled:
+            self.collect_patch_rewards(results, bs)
         dino_wall = time.perf_counter()-t0
         rewards = []
         for r, cosine in zip(results,scores):
