@@ -27,7 +27,7 @@ def extract_python(text: str) -> str:
 
 def _generate_copilot(prompt: str, system_prompt: str, model: str = DEFAULT_MODELS["copilot"],
                   reference_image=None, previous_code=None, previous_render=None,
-                  feedback=None, timeout: int = 1200, copilot: str = 'copilot', text_only=False) -> str:
+                  feedback=None, timeout: int = 1200, copilot: str = 'copilot', text_only=False, target_image=None) -> str:
     """Return Blender Python code without executing it."""
     executable = shutil.which(copilot)
     if not executable:
@@ -36,6 +36,8 @@ def _generate_copilot(prompt: str, system_prompt: str, model: str = DEFAULT_MODE
     attachments = []
     if reference_image:
         attachments.append((reference_image, 'Reference image: match geometry, colors, layout and camera.'))
+    if target_image:
+        attachments.append((target_image, 'Ground-truth edited image: use as the desired result.'))
     if previous_code:
         parts.append('Previous scene implementation:\n' + previous_code)
     if previous_render:
@@ -102,6 +104,7 @@ def _generate_openai(
     feedback=None,
     timeout=1200,
     text_only=False,
+    target_image=None,
 ):
     """Generate or refine Blender Python code."""
 
@@ -120,6 +123,10 @@ def _generate_openai(
         content.append(
             image_to_content(reference_image)
         )
+
+    if target_image:
+        content.append({"type": "input_text", "text": "Ground-truth edited image: use as the desired result."})
+        content.append(image_to_content(target_image))
 
     if previous_code:
         content.append({
@@ -182,7 +189,7 @@ _TORCH_MODELS = {}
 def _generate_qwen(prompt, system_prompt, model, reference_image=None,
                          previous_code=None, previous_render=None, feedback=None,
                          timeout=1200, text_only=False, max_tokens=32768,
-                         thinking=True, device="cuda:0"):
+                         thinking=True, device="cuda:0", target_image=None):
     """Native Transformers inference; cache one model per process/device."""
     import torch
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration, StoppingCriteria, StoppingCriteriaList
@@ -205,6 +212,9 @@ def _generate_qwen(prompt, system_prompt, model, reference_image=None,
     if reference_image:
         add_text("Reference image: match geometry, colors, layout and camera.")
         add_image(reference_image)
+    if target_image:
+        add_text("Ground-truth edited image: use as the desired result.")
+        add_image(target_image)
     if previous_code:
         add_text("Previous scene implementation:\n" + previous_code)
     if previous_render:
@@ -245,7 +255,7 @@ def _generate_qwen(prompt, system_prompt, model, reference_image=None,
 def _generate_vllm(client, prompt, system_prompt, model, reference_image=None,
                    previous_code=None, previous_render=None, feedback=None,
                    timeout=1200, text_only=False, max_tokens=32768,
-                   thinking=True, reasoning_effort="medium"):
+                   thinking=True, reasoning_effort="medium", target_image=None):
     """Multimodal Chat Completions against a shared vLLM server."""
     content = []
     def add_text(text):
@@ -262,6 +272,9 @@ def _generate_vllm(client, prompt, system_prompt, model, reference_image=None,
     if reference_image:
         add_text("Reference image: match geometry, colors, layout and camera.")
         add_image(reference_image)
+    if target_image:
+        add_text("Ground-truth edited image: use as the desired result.")
+        add_image(target_image)
     if previous_code:
         add_text("Previous scene implementation:\n" + previous_code)
     if previous_render:
@@ -333,10 +346,12 @@ class LLMBackend:
             self.client = OpenAI()
 
     def generate_code(self, prompt, system_prompt, reference_image=None,
-                      previous_code=None, previous_render=None, feedback=None):
+                      previous_code=None, previous_render=None, feedback=None, *, target_image=None):
         common = dict(prompt=prompt, system_prompt=system_prompt, model=self.model,
                       reference_image=reference_image, previous_code=previous_code,
                       previous_render=previous_render, feedback=feedback, timeout=self.timeout)
+        if target_image is not None:
+            common["target_image"] = target_image
         if self.backend == "openai":
             return _generate_openai(client=self.client, reasoning_effort=self.reasoning_effort, **common)
         if self.backend == "vllm":
