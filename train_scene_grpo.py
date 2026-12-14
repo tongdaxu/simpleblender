@@ -99,7 +99,7 @@ class SceneGRPO(SwiftRLHF):
 
             install_async_reward(trainer)
         if os.environ.get('SCENE_VAL_JSONL'):
-            trainer.add_callback(SceneValidationCallback(trainer))
+            trainer.add_callback(SceneValidationCallback(trainer, enable_thinking=self.args.enable_thinking))
         return super().train(trainer, *args, **kwargs)
 
 

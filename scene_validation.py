@@ -10,7 +10,7 @@ import traceback
 from pathlib import Path
 
 
-def prepare(row, root, processor):
+def prepare(row, root, processor, *, enable_thinking=False):
     from PIL import Image
     images = iter(row['images'])
     refs, messages = [], []
@@ -30,7 +30,7 @@ def prepare(row, root, processor):
     if len(refs) != 1:
         raise ValueError('Expected one image')
     return refs[0], processor.apply_chat_template(messages, tokenize=True,
-        add_generation_prompt=True, return_dict=True, return_tensors='pt', enable_thinking=False)
+        add_generation_prompt=True, return_dict=True, return_tensors='pt', enable_thinking=enable_thinking)
 
 
 def worker(job_path):
@@ -39,6 +39,7 @@ def worker(job_path):
     from transformers import AutoProcessor, AutoModelForImageTextToText
     from blender_backend import render_scene
     from model_backend import extract_python, LLMBackend
+    from scene_thinking import scene_answer
     job = json.loads(Path(job_path).read_text())
     root = Path(job['root'])
     processor = AutoProcessor.from_pretrained(job['processor'])
@@ -62,7 +63,8 @@ def worker(job_path):
         ref.save(out / 'reference.png')
         error = ''
         try:
-            _, inputs = prepare(row, Path(job['data_root']), processor)
+            thinking = job.get('enable_thinking', False)
+            _, inputs = prepare(row, Path(job['data_root']), processor, enable_thinking=thinking)
             if config.get('scene_vggt_mode') == 'concatenation':
                 from scene_vggt_tokens import expand_image_tokens
 
@@ -77,7 +79,19 @@ def worker(job_path):
                 generated = model.generate(**inputs, max_new_tokens=job['max_tokens'],
                     do_sample=False, use_cache=True, synced_gpus=False)
             tokens = generated[0, inputs['input_ids'].shape[1]:]
-            text = processor.decode(tokens, skip_special_tokens=True).rsplit('</think>', 1)[-1]
+            if thinking:
+                # Preserve only the reasoning delimiters among special tokens.
+                tokenizer = processor.tokenizer
+                specials = set(tokenizer.all_special_ids)
+                token_ids = tokens.tolist()
+                pieces = tokenizer.convert_ids_to_tokens(token_ids)
+                kept = [token for token, piece in zip(token_ids, pieces, strict=True)
+                        if token not in specials or piece in {'<think>', '</think>'}]
+                decoded = tokenizer.decode(kept, skip_special_tokens=False)
+                (out / 'generated_raw.txt').write_text(decoded, encoding='utf-8')
+                text = scene_answer('<think>\n' + decoded)
+            else:
+                text = scene_answer(processor.decode(tokens, skip_special_tokens=True))
             (out / 'generated.txt').write_text(text, encoding='utf-8')
             del generated, tokens, inputs
             records.append((i, out, ref, text, error))
@@ -193,8 +207,12 @@ if __name__ != '__main__':
     from transformers import TrainerCallback
 
     class SceneValidationCallback(TrainerCallback):
-        def __init__(self, trainer, processor=None):
+        def __init__(self, trainer, processor=None, *, enable_thinking=False):
             self.trainer = trainer
+            override = os.getenv('SCENE_VAL_ENABLE_THINKING')
+            if override not in (None, '0', '1'):
+                raise ValueError('SCENE_VAL_ENABLE_THINKING must be 0 or 1')
+            self.enable_thinking = override == '1' if override is not None else bool(enable_thinking)
             path = Path(os.environ['SCENE_VAL_JSONL']).resolve()
             self.data_root = path.parent
             rows = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
@@ -238,6 +256,7 @@ if __name__ != '__main__':
                         data_root=str(self.data_root), rows=assigned,
                         attention=os.getenv('SCENE_VAL_ATTN_IMPL','sdpa'),
                         max_tokens=int(os.getenv('SCENE_VAL_MAX_NEW_TOKENS','16384')),
+                        enable_thinking=self.enable_thinking,
                         blender=os.getenv('SCENE_VAL_BLENDER','blender'),
                         samples=int(os.getenv('SCENE_VAL_RENDER_SAMPLES','8')),
                         render_timeout=int(os.getenv('SCENE_VAL_RENDER_TIMEOUT','120')),

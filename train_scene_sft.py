@@ -45,7 +45,7 @@ class SceneSft(SwiftSft):
             self.model.model.visual.scene_vggt_projector.requires_grad_(True)
         if os.environ.get("SCENE_VAL_JSONL"):
             trainer.add_callback(
-                SceneValidationCallback(trainer)
+                SceneValidationCallback(trainer, enable_thinking=self.args.enable_thinking)
             )
 
         return super().train(

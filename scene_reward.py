@@ -21,6 +21,7 @@ except ImportError:
 sys.path.insert(0, os.environ.get('SCENE_PROJECT_DIR', str(Path(__file__).resolve().parent)))
 from blender_backend import render_scene
 from model_backend import extract_python, LLMBackend
+from scene_thinking import scene_answer
 
 import torch
 from transformers import AutoModel, AutoImageProcessor
@@ -216,7 +217,7 @@ class SceneReward(ORM):
     def task_key(text, path):
         if not isinstance(text, str) or not isinstance(path, str):
             raise TypeError('Expected text completions and source_image path strings')
-        return text.rsplit('</think>', 1)[-1].strip(), path
+        return scene_answer(text), path
 
     def __call__(self, completions, source_image=None, images=None, **kwargs):
         if source_image is None:

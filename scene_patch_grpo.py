@@ -5,6 +5,8 @@ from itertools import accumulate
 import numpy as np
 import torch
 
+from scene_thinking import scene_answer_offset
+
 GRID = 16
 
 
@@ -24,13 +26,15 @@ def token_byte_spans(tokenizer, token_ids):
     """Recover sampled byte spans, even for noncanonical BPE segmentations."""
     specials = set(tokenizer.all_special_ids)
     pieces = tokenizer.convert_ids_to_tokens(token_ids)
+    kept = [token for token, piece in zip(token_ids, pieces, strict=True)
+            if token not in specials or piece in {"<think>", "</think>"}]
     try:
-        raw = [b'' if token in specials else bytes(BYTE_LEVEL_DECODER[c] for c in piece)
+        raw = [b'' if token in specials and piece not in {'<think>', '</think>'} else bytes(BYTE_LEVEL_DECODER[c] for c in piece)
                for token, piece in zip(token_ids, pieces, strict=True)]
     except (KeyError, TypeError):
         return None
     text = b''.join(raw)
-    decoded = tokenizer.decode(token_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+    decoded = tokenizer.decode(kept, skip_special_tokens=False, clean_up_tokenization_spaces=False)
     if text != decoded.encode('utf-8'):
         return None
     end = np.array(list(accumulate(map(len, raw))), dtype=np.int64)
@@ -44,7 +48,11 @@ def token_patch_advantages(tokenizer, token_ids, folder, patch_advantage):
     decoded, starts, ends = spans
     source = (folder / 'scene.py').read_text(encoding='utf-8')
     source_bytes = source.encode('utf-8')
-    offset = decoded.find(source_bytes)
+    text = decoded.decode("utf-8")
+    answer_offset = scene_answer_offset(text)
+    if answer_offset is None:
+        return None
+    offset = decoded.find(source_bytes, len(text[:answer_offset].encode("utf-8")))
     if offset < 0 or decoded.find(source_bytes, offset + 1) >= 0:
         return None
     snippets = json.loads((folder / 'provenance.json').read_text())['snippets']
