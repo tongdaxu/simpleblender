@@ -40,7 +40,7 @@ USER_PROMPT = (
 
 
 def process_sample(sample_dir):
-    image_path = sample_dir / "original.webp"
+    image_path = sample_dir / "original.jpg"
     code_path = sample_dir / "iter_00" / "scene.py"
 
     if not image_path.is_file():
