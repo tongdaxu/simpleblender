@@ -2,6 +2,10 @@ import argparse
 import ast
 import json
 import random
+from functools import partial
+import subprocess
+
+from sft_spatial_targets import extract_geometry, format_thinking
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
@@ -39,7 +43,8 @@ USER_PROMPT = (
 )
 
 
-def process_sample(sample_dir):
+def process_sample(sample_dir, *, thinking=False, blender='blender',
+                   timeout=120, blender_threads=1, min_area=16, max_objects=64):
     image_path = sample_dir / "original.jpg"
     code_path = sample_dir / "iter_00" / "scene.py"
 
@@ -67,11 +72,30 @@ def process_sample(sample_dir):
 
             image.verify()
 
+        system_prompt = SYSTEM_PROMPT
+        if thinking:
+            try:
+                geometry = extract_geometry(code_path, (256, 256), blender,
+                                            timeout, blender_threads)
+                reasoning = format_thinking(geometry, min_area, max_objects)
+            except subprocess.TimeoutExpired:
+                return None, "geometry_timeout"
+            except (subprocess.CalledProcessError, OSError, ValueError, KeyError):
+                return None, "geometry_failed"
+            if any(tag in code for tag in ("<think>", "</think>")):
+                return None, "unexpected_think_tag"
+            code = f"<think>\n{reasoning}\n</think>\n\n{code}"
+            system_prompt = SYSTEM_PROMPT.rsplit("Return only", 1)[0] + (
+                "First plan the scene using projected mesh bounding boxes in pixels "
+                "and camera-axis depth at each box center, using null when unknown. "
+                "Then return the complete executable Python script without Markdown fences."
+            )
+
         sample = {
             "messages": [
                 {
                     "role": "system",
-                    "content": SYSTEM_PROMPT,
+                    "content": system_prompt,
                 },
                 {
                     "role": "user",
@@ -127,7 +151,10 @@ def main(args):
     ) as executor:
 
         results = executor.map(
-            process_sample,
+            partial(process_sample, thinking=args.enable_thinking,
+                    blender=args.blender, timeout=args.blender_timeout,
+                    blender_threads=args.blender_threads,
+                    min_area=args.min_box_area, max_objects=args.max_objects),
             sample_dirs,
         )
 
@@ -197,4 +224,14 @@ if __name__ == "__main__":
         default=42,
     )
 
-    main(parser.parse_args())
+    parser.add_argument("--enable-thinking", action="store_true",
+                        help="Generate spatial thinking labels by executing trusted scene scripts")
+    parser.add_argument("--blender", default="blender")
+    parser.add_argument("--blender-timeout", type=float, default=120)
+    parser.add_argument("--blender-threads", type=int, default=1)
+    parser.add_argument("--min-box-area", type=int, default=16)
+    parser.add_argument("--max-objects", type=int, default=64)
+    args = parser.parse_args()
+    if min(args.workers, args.blender_threads, args.max_objects, args.blender_timeout) <= 0 or args.min_box_area < 0:
+        parser.error("Invalid worker, timeout or geometry limits")
+    main(args)
