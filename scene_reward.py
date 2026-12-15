@@ -21,7 +21,7 @@ except ImportError:
 sys.path.insert(0, os.environ.get('SCENE_PROJECT_DIR', str(Path(__file__).resolve().parent)))
 from blender_backend import render_scene
 from model_backend import extract_python, LLMBackend
-from scene_thinking import scene_answer
+from scene_thinking import scene_answer_offset
 
 import torch
 from transformers import AutoModel, AutoImageProcessor
@@ -61,6 +61,8 @@ def load_dino(model_name, device):
 REPAIR_SYSTEM = '''You are a Blender 5.0.1 Python expert. Repair the supplied script using the error traceback. Your output will be saved as scene.py and executed by render_scene() in blender_backend.py in a fresh headless Blender scene. It must pass ast.parse() and execute successfully, construct all geometry and materials at execution time, and assign an active camera to bpy.context.scene.camera. Define variables and invoke scene construction functions. Fix syntax, indentation, imports, undefined names and invalid Blender APIs. Do not access source images, external files, network, subprocesses or PIL. Do not render, save or exit Blender. Make minimal corrections only; preserve geometry, materials, object counts, layout and camera. Do not redesign the scene or remove objects to bypass errors. Return the entire executable Python script only, without Markdown fences or explanations.'''
 
 class SceneReward(ORM):
+    require_thinking = False
+
     def __init__(self, *args, **kwargs):
         super().__init__()
         self.root = Path(os.getenv('SCENE_REWARD_DIR', './reward_outputs')).resolve()
@@ -101,6 +103,9 @@ class SceneReward(ORM):
     def evaluate_render(self, task):
         text, source, folder = task
         folder.mkdir(parents=True, exist_ok=True)
+        if text is None:
+            return dict(source=source, folder=folder, chosen=None, original_success=False,
+                        final_success=False, repair_attempts=0, format_error=True)
         with Image.open(source) as im: ref = im.convert('RGB')
         ref.save(folder/'reference.png')
         (folder/'code_before_repair.py').write_text(text, encoding='utf-8')
@@ -213,11 +218,12 @@ class SceneReward(ORM):
                 records[i] = (scores.numpy(), result['folder'] / 'original')
         return records
 
-    @staticmethod
-    def task_key(text, path):
+    def task_key(self, text, path):
         if not isinstance(text, str) or not isinstance(path, str):
             raise TypeError('Expected text completions and source_image path strings')
-        return scene_answer(text), path
+        offset = scene_answer_offset(text, require_thinking=self.require_thinking)
+        # Keep format failures distinct from a valid block with an empty answer.
+        return (None if offset is None else text[offset:].strip()), path
 
     def __call__(self, completions, source_image=None, images=None, **kwargs):
         if source_image is None:
@@ -251,11 +257,15 @@ class SceneReward(ORM):
         records = self.collect_patch_rewards(results, bs) if self.patch_grpo_enabled else [None] * len(results)
         rewards = []
         for r, cosine in zip(results,scores):
-            corr = 0.0 if r['original_success'] else -0.1
-            reward = corr + cosine
+            if r.get('format_error', False):
+                reward = -1.0
+            else:
+                corr = 0.0 if r['original_success'] else -0.1
+                reward = corr + cosine
+                r.update(R_corr=corr, R_cos=cosine)
             rewards.append(reward)
             folder = r.pop('folder'); r.pop('chosen')
-            r.update(R_corr=corr,R_cos=cosine,reward=reward)
+            r['reward'] = reward
             (folder/'result.json').write_text(json.dumps(r,indent=2))
         return rewards, records
 

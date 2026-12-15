@@ -41,7 +41,7 @@ def token_byte_spans(tokenizer, token_ids):
     return text, end - np.array(list(map(len, raw))), end
 
 
-def token_patch_advantages(tokenizer, token_ids, folder, patch_advantage):
+def token_patch_advantages(tokenizer, token_ids, folder, patch_advantage, *, require_thinking=False):
     spans = token_byte_spans(tokenizer, token_ids)
     if spans is None:
         return None
@@ -49,7 +49,7 @@ def token_patch_advantages(tokenizer, token_ids, folder, patch_advantage):
     source = (folder / 'scene.py').read_text(encoding='utf-8')
     source_bytes = source.encode('utf-8')
     text = decoded.decode("utf-8")
-    answer_offset = scene_answer_offset(text)
+    answer_offset = scene_answer_offset(text, require_thinking=require_thinking)
     if answer_offset is None:
         return None
     offset = decoded.find(source_bytes, len(text[:answer_offset].encode("utf-8")))
@@ -144,7 +144,8 @@ def install_patch_grpo(trainer, weight):
                     continue
                 if len(token_ids) != int(mask.sum()):
                     raise RuntimeError('Patch GRPO token count does not match Swift completion mask')
-                mapped = token_patch_advantages(tokenizer, token_ids, record[1], patch_adv)
+                mapped = token_patch_advantages(tokenizer, token_ids, record[1], patch_adv,
+                                                require_thinking=reward.require_thinking)
                 if mapped is None:
                     continue
                 values, valid = mapped

@@ -1,13 +1,21 @@
 """Identify the final-answer span of a Qwen scene completion."""
 
 
-def scene_answer_offset(text):
-    """Return the answer's character offset, or None for unfinished thinking."""
+def scene_answer_offset(text, *, require_thinking=False):
+    """Return the answer offset, or None for an invalid reasoning block."""
     stripped = text.lstrip()
     if stripped.startswith("<think>"):
-        closing = text.find("</think>", len(text) - len(stripped) + len("<think>"))
-        return None if closing < 0 else closing + len("</think>")
+        start = len(text) - len(stripped) + len("<think>")
+        closing = text.find("</think>", start)
+        if closing < 0 or "<think>" in text[start:closing]:
+            return None
+        return closing + len("</think>")
     # Some decoders omit the opening marker when it was part of the prompt.
+    if require_thinking:
+        closing = text.find("</think>")
+        if closing < 0 or "<think>" in text[:closing]:
+            return None
+        return closing + len("</think>")
     offset = 0
     for line in text.splitlines(keepends=True):
         if line.lstrip().startswith("</think>"):

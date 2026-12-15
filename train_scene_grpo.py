@@ -85,6 +85,13 @@ class SceneGRPO(SwiftRLHF):
         return super().run()
 
     def train(self, trainer, *args, **kwargs):
+        for reward in trainer.reward_funcs:
+            if hasattr(reward, 'require_thinking'):
+                reward.require_thinking = bool(trainer.template.enable_thinking)
+                if reward.require_thinking:
+                    # Keep truncated completions in the policy loss so the
+                    # format penalty can update the policy.
+                    trainer.overlong_filter = False
         if self.vggt_checkpoint:
             from scene_vggt_rollout import install_vggt_rollout
 
