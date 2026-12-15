@@ -43,6 +43,11 @@ class SceneSft(SwiftSft):
             if self.projector_only:
                 self.model.requires_grad_(False)
             self.model.model.visual.scene_vggt_projector.requires_grad_(True)
+        if os.getenv("SCENE_SFT_CODE_METRICS", "1" if self.args.enable_thinking else "0") == "1":
+            from scene_sft_metrics import install_scene_sft_metrics
+
+            tokenizer = getattr(self.processor, "tokenizer", self.processor)
+            install_scene_sft_metrics(trainer, tokenizer)
         if os.environ.get("SCENE_VAL_JSONL"):
             trainer.add_callback(
                 SceneValidationCallback(trainer, enable_thinking=self.args.enable_thinking)
