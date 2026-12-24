@@ -9,6 +9,7 @@ from PIL import Image
 
 from blender_backend import render_scene
 from model_backend import LLMBackend
+from qwen38_prompt import scene_prompt, prelude, uses_helpers
 
 
 SYSTEM_PROMPT = """
@@ -156,6 +157,11 @@ def main(args):
     system_prompt = BBOX_SYSTEM_PROMPT if bbox_only else SYSTEM_PROMPT
     expansion_system_prompt = BBOX_EXPANSION_SYSTEM_PROMPT if bbox_only else EXPANSION_SYSTEM_PROMPT
     system_prompt += "\n\n" + SCENE_SCOPE
+    script_prefix = ""
+    if args.image and not bbox_only:
+        system_prompt = scene_prompt(system_prompt, llm, width, height)
+        if uses_helpers(llm):
+            script_prefix = prelude(width, height)
     expansion_system_prompt += "\n\n" + SCENE_SCOPE
     print(f"Scene mode: {'bounding boxes' if bbox_only else 'detailed primitives'}")
 
@@ -269,7 +275,7 @@ def main(args):
             print("Executing Blender...")
             try:
                 outputs = render_scene(
-                    script=code,
+                    script=script_prefix + code,
                     output_dir=attempt_dir,
                     resolution=(width, height),
                     blender_path=args.blender,
