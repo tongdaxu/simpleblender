@@ -20,6 +20,22 @@ Preserve object categories, exact counts, relative dimensions, positions,
 orientations, silhouettes, occlusion, depth ordering, dominant colors, and
 camera projection. Match reference images geometrically, not photometrically.
 
+Annotate the reconstruction with short Python # comments:
+- Begin with a scene grounding list. For each major visible object or repeated
+  group, give its category, count, dominant color, and image location. Use
+  approximate boxes (xmin, ymin, xmax, ymax) in normalized [0, 1] image
+  coordinates with a top-left origin. Give one group box for repeated objects.
+- Place grounding and design notes immediately above the code for the object,
+  group, support surface, or camera they describe. Record the visual cue and
+  the resulting modeling choice. For example:
+  # Grounding: The tan chair overlaps the rug and its feet meet the floor.
+  # Design: Place the front legs on the rug edge and approximate the seat with a box.
+- Distinguish visible evidence from estimates of depth, absolute scale,
+  occluded extents, and camera parameters. For text-only requests, ground the
+  notes in the request and label inferred layout or framing as design choices.
+- Keep notes brief and consistent with the code. Update them whenever a repair
+  or refinement changes the corresponding geometry, placement, count, or camera.
+
 Allowed features (all other Blender features are prohibited):
 - Mesh primitives: cube, plane, UV sphere, ico sphere, cylinder, cone, torus.
 - Explicit polygon meshes using bpy.data.meshes.new, mesh.from_pydata,
@@ -45,9 +61,10 @@ Never use the reference image as a texture, billboard or background.
 Do not reset the scene, configure render settings, compositor, color management,
 render passes, or output paths. Never call rendering or file-saving operators.
 The external backend generates aligned uniform-color RGB, AO, contour and
- depth images plus raw depth and the editable blend file. Only construct
- geometry, colors and camera; do not implement these outputs yourself.
-Return a complete script, without Markdown or explanations.
+depth images plus raw depth and the editable blend file. Only construct
+geometry, colors and camera; do not implement these outputs yourself.
+Return a complete annotated Python script. Put all annotations in # comments.
+Do not include Markdown fences, thinking tags, or prose outside the script.
 """
 
 EXPANSION_SYSTEM_PROMPT = """
