@@ -44,7 +44,7 @@ USER_PROMPT = (
 
 
 def process_sample(sample_dir, *, thinking=False, blender='blender',
-                   timeout=120, blender_threads=1, min_area=16, max_objects=64):
+                   timeout=120, blender_threads=1, min_area=16, max_objects=64, object_level='top'):
     image_path = sample_dir / "original.jpg"
     code_path = sample_dir / "iter_00" / "scene.py"
 
@@ -76,7 +76,7 @@ def process_sample(sample_dir, *, thinking=False, blender='blender',
         if thinking:
             try:
                 geometry = extract_geometry(code_path, (256, 256), blender,
-                                            timeout, blender_threads)
+                                            timeout, blender_threads, object_level)
                 reasoning = format_thinking(geometry, min_area, max_objects)
             except subprocess.TimeoutExpired:
                 return None, "geometry_timeout"
@@ -86,7 +86,7 @@ def process_sample(sample_dir, *, thinking=False, blender='blender',
                 return None, "unexpected_think_tag"
             code = f"<think>\n{reasoning}\n</think>\n\n{code}"
             system_prompt = SYSTEM_PROMPT.rsplit("Return only", 1)[0] + (
-                "First plan the scene using projected mesh bounding boxes in pixels "
+                f"First plan the scene using projected {'top-level object' if object_level == 'top' else 'mesh'} bounding boxes in pixels "
                 "and camera-axis depth at each box center, using null when unknown. "
                 "Then return the complete executable Python script without Markdown fences."
             )
@@ -154,7 +154,8 @@ def main(args):
             partial(process_sample, thinking=args.enable_thinking,
                     blender=args.blender, timeout=args.blender_timeout,
                     blender_threads=args.blender_threads,
-                    min_area=args.min_box_area, max_objects=args.max_objects),
+                    min_area=args.min_box_area, max_objects=args.max_objects,
+                    object_level=args.object_level),
             sample_dirs,
         )
 
@@ -231,6 +232,8 @@ if __name__ == "__main__":
     parser.add_argument("--blender-threads", type=int, default=1)
     parser.add_argument("--min-box-area", type=int, default=16)
     parser.add_argument("--max-objects", type=int, default=64)
+    parser.add_argument("--object-level", choices=("top", "mesh"), default="top",
+                        help="Annotate top-level parent groups or individual meshes")
     args = parser.parse_args()
     if min(args.workers, args.blender_threads, args.max_objects, args.blender_timeout) <= 0 or args.min_box_area < 0:
         parser.error("Invalid worker, timeout or geometry limits")

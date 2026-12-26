@@ -1,6 +1,7 @@
 """Blender-side geometry extraction; no rendering or third-party dependencies."""
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -9,7 +10,44 @@ from mathutils import Vector
 from bpy_extras.object_utils import world_to_camera_view
 
 
-def extract(source, width, height):
+def annotation_root(obj, object_level='top'):
+    """Top-level Blender parent (including Empty), or the mesh itself."""
+    if object_level == 'mesh':
+        return obj
+    if object_level != 'top':
+        raise ValueError(f'Unknown object level: {object_level}')
+    while obj.parent is not None:
+        obj = obj.parent
+    return obj
+
+
+def add_projected_mesh(groups, root_name, mesh_name, box, depth_min, depth_max):
+    if root_name not in groups:
+        groups[root_name] = dict(bbox=list(box), members=set(),
+                                 depth_min=depth_min, depth_max=depth_max)
+    group = groups[root_name]
+    old = group['bbox']
+    group['bbox'] = [min(old[0], box[0]), min(old[1], box[1]),
+                     max(old[2], box[2]), max(old[3], box[3])]
+    group['members'].add(mesh_name)
+    group['depth_min'] = min(group['depth_min'], depth_min)
+    group['depth_max'] = max(group['depth_max'], depth_max)
+
+
+def group_records(groups, center_depth):
+    records = []
+    for name, group in groups.items():
+        box = group['bbox']
+        cx, cy = (box[0]+box[2])/2, (box[1]+box[3])/2
+        depth, hit_name = center_depth(cx, cy)
+        records.append(dict(name=name, bbox=box,
+            depth_center=depth if hit_name in group['members'] else None,
+            depth_3d_center=(group['depth_min']+group['depth_max'])/2,
+            center_hit_object=hit_name))
+    return records
+
+
+def extract(source, width, height, object_level='top'):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     exec(compile(source.read_text(encoding='utf-8'), str(source), 'exec'),
          {'__name__': '__main__', '__file__': str(source)})
@@ -55,9 +93,12 @@ def extract(source, width, height):
             a, da = b, db
         return result
 
-    records = []
+    groups = {}
     for obj in scene.objects:
         if obj.type != 'MESH' or obj.hide_render:
+            continue
+        # Skip Blender's automatically numbered duplicate names.
+        if re.search(r'\.[0-9]+$', obj.name):
             continue
         evaluated = obj.evaluated_get(dg)
         mesh = evaluated.to_mesh()
@@ -90,19 +131,18 @@ def extract(source, width, height):
                    min(width,math.ceil(xmax)), min(height,math.ceil(ymax))]
             if box[2] <= box[0] or box[3] <= box[1]:
                 continue
-            cx, cy = (box[0]+box[2])/2, (box[1]+box[3])/2
-            depth, hit_name = center_depth(cx,cy)
             depths = [-v.z for v in vertices]
-            records.append(dict(name=obj.name, bbox=box,
-                depth_center=depth if hit_name == obj.name else None,
-                depth_3d_center=(min(depths)+max(depths))/2,
-                center_hit_object=hit_name))
+            root = annotation_root(obj, object_level)
+            add_projected_mesh(groups, root.name, obj.name, box,
+                               min(depths), max(depths))
         finally:
             evaluated.to_mesh_clear()
-    return dict(width=width, height=height, objects=records)
+    return dict(width=width, height=height, object_level=object_level,
+                objects=group_records(groups, center_depth))
 
 
 if __name__ == '__main__':
-    source, output, width, height = sys.argv[sys.argv.index('--')+1:]
-    result = extract(Path(source), int(width), int(height))
+    source, output, width, height, *options = sys.argv[sys.argv.index('--')+1:]
+    result = extract(Path(source), int(width), int(height),
+                     options[0] if options else 'top')
     Path(output).write_text(json.dumps(result, allow_nan=False), encoding='utf-8')
